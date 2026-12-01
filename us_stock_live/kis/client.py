@@ -179,6 +179,7 @@ class KISClient(KISBaseClient):
         order_no: str = "",
         ctx_area_fk200: str = "",
         ctx_area_nk200: str = "",
+        response_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         tr_id = "TTTS3035R" if self.is_live else "VTTS3035R"
         return self.get(
@@ -200,4 +201,5 @@ class KISClient(KISBaseClient):
                 "CTX_AREA_FK200": ctx_area_fk200,
                 "CTX_AREA_NK200": ctx_area_nk200,
             },
+            response_headers=response_headers,
         )

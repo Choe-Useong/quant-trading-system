@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any
 
 
+# Execution-report order statuses whose outcome at the broker is unknown (LIVE-002): "uncertain"
+# when the reply was lost, "sending" left on disk when the run stopped before recording a reply.
+UNCERTAIN_ORDER_STATUSES = frozenset({"sending", "uncertain"})
+
+
 def read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 

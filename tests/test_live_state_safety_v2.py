@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import contextlib
+import http.client
+import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -624,6 +632,583 @@ class FuturesNotificationTest(unittest.TestCase):
         self.assertIn("'marginBalance'", message)
         self.assertNotIn("older run", message)
         self.assertIn("로그  demo.log", message)
+
+
+# --- LIVE-002: submission records, unknown order outcomes and the broker open-order check -------------
+
+# Order reply as KIS returned it in the 2026 live runs (order-cash and overseas order share the shape).
+KIS_ORDER_OK = {
+    "rt_cd": "0",
+    "msg_cd": "APBK0013",
+    "msg1": "주문 전송 완료 되었습니다.",
+    "output": {"KRX_FWDG_ORD_ORGNO": "91252", "ODNO": "0006469700", "ORD_TMD": "091218"},
+}
+# HTTP 200 rejection; the message text is from a 2026-07 live rejection.
+KIS_ORDER_REJECTED = {"rt_cd": "1", "msg1": "주문가능금액을 초과 했습니다"}
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict | bytes, headers: dict | None = None) -> None:
+        self._body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.headers = Message()
+        for key, value in (headers or {}).items():
+            self.headers[key] = value
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+def _http_error(code: int, body: bytes) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://kis.invalid/uapi", code, "error", Message(), io.BytesIO(body))
+
+
+class KisOrderOutcomeTest(unittest.TestCase):
+    """LIVE-002: an order POST whose reply was lost is 'outcome unknown', never a plain failure."""
+
+    def _call(self, effect: object, *, method: str = "POST", headers: dict | None = None) -> dict:
+        from live_common import kis_base
+
+        request = urllib.request.Request("https://kis.invalid/uapi", data=b"{}" if method == "POST" else None, method=method)
+        with patch.object(kis_base.urllib.request, "urlopen", side_effect=effect), patch.object(kis_base.time, "sleep"):
+            return kis_base._read_json_response(request, response_headers=headers)
+
+    def test_post_outcomes(self) -> None:
+        from live_common.kis_base import KISError, KISOutcomeUnknownError
+
+        rate_limit = json.dumps({"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "초당 거래건수를 초과하였습니다."}).encode()
+        # Gateway error bodies as logged in 2026-11 (the first with HTTP 403, the second with HTTP 500 on a
+        # balance query): gateway errors carry rt_cd too, but do not show whether an order was processed.
+        gateway_error = json.dumps({"error_description": "서버 에러가 발생했습니다.", "error_code": "EGW00002"}).encode()
+        gateway_routing = json.dumps({"rt_cd": "1", "msg_cd": "EGW00300", "msg1": "Gateway 라우팅 오류가 발생했습니다."}).encode()
+        unknown = {
+            "read timeout": TimeoutError("The read operation timed out"),
+            "closed without reply": http.client.RemoteDisconnected("Remote end closed connection without response"),
+            "reset after send": ConnectionResetError(10054, "connection reset"),
+            "gateway 500 server error": _http_error(500, gateway_error),
+            "gateway 500 routing error": _http_error(500, gateway_routing),
+            "gateway timeout page": _http_error(504, b"<html>Gateway Time-out</html>"),
+            "unreadable 200": [_FakeHTTPResponse(b"<html>maintenance</html>")],
+        }
+        for name, effect in unknown.items():
+            with self.subTest(name):
+                with self.assertRaises(KISOutcomeUnknownError):
+                    self._call(effect)
+        definite = {
+            "connection refused": urllib.error.URLError(ConnectionRefusedError(10061, "refused")),
+            "rate limit 500": _http_error(500, rate_limit),
+            "gateway 403": _http_error(403, gateway_error),
+            "rejected 200": [_FakeHTTPResponse(KIS_ORDER_REJECTED)],
+        }
+        for name, effect in definite.items():
+            with self.subTest(name):
+                with self.assertRaises(KISError) as caught:
+                    self._call(effect)
+                self.assertNotIsInstance(caught.exception, KISOutcomeUnknownError)
+        self.assertEqual(self._call([_FakeHTTPResponse(KIS_ORDER_OK)])["output"]["ODNO"], "0006469700")
+
+    def test_get_keeps_transport_errors_and_returns_headers(self) -> None:
+        with self.assertRaises(TimeoutError):
+            self._call(TimeoutError("timed out"), method="GET")
+        headers: dict = {}
+        payload = self._call([_FakeHTTPResponse({"rt_cd": "0", "output1": []}, {"tr_cont": "M"})], method="GET", headers=headers)
+        self.assertEqual((payload["rt_cd"], headers["tr_cont"]), ("0", "M"))
+
+    def test_unanswered_token_request_is_a_plain_failure(self) -> None:
+        from live_common import kis_base
+
+        with tempfile.TemporaryDirectory() as directory:
+
+            class Client(kis_base.KISBaseClient):
+                def _token_cache_path(self) -> Path:
+                    return Path(directory) / "token.json"
+
+            client = Client(kis_base.KISConfig("live", "key", "secret", "12345678", "01", "https://kis.invalid"))
+            with patch.object(kis_base.urllib.request, "urlopen", side_effect=TimeoutError("timed out")):
+                with self.assertRaises(kis_base.KISError) as caught:
+                    client.issue_access_token(force_refresh=True)
+        self.assertNotIsInstance(caught.exception, kis_base.KISOutcomeUnknownError)
+
+
+class OpenOrderCheckTest(unittest.TestCase):
+    """LIVE-002: orders still working at the broker, read from the real order-list fields."""
+
+    def test_kr_working_orders(self) -> None:
+        from kr_stock_live.trading import check_fills
+
+        today = "20261202"
+        unreadable = {
+            key: value
+            for key, value in _kr_row("0006500005", "069500", ord_dt=today, ord_qty=5, ccld_qty=0, rmn_qty=5).items()
+            if key != "rmn_qty"
+        }
+        rows = [
+            dict(_kr_row("0006500001", "069500", ord_dt=today, ord_qty=5, ccld_qty=2, rmn_qty=3), sll_buy_dvsn_cd="02"),
+            _kr_row("0006500002", "069500", ord_dt=today, ord_qty=5, ccld_qty=5, rmn_qty=0),
+            _kr_row("0006500003", "069500", ord_dt=today, ord_qty=5, ccld_qty=1, rmn_qty=0, cncl=4),
+            # Yesterday's regular-session order with quantity left has ended.
+            _kr_row("0006400000", "446690", ord_dt="20261201", ord_qty=10, ccld_qty=4, rmn_qty=6),
+            unreadable,
+        ]
+        working = check_fills.working_orders(rows, today=today)
+        self.assertEqual([order["order_no"] for order in working], ["0006500001", "0006500005"])
+        self.assertEqual((working[0]["symbol"], working[0]["side"], working[0]["open_qty"]), ("069500", "buy", 3.0))
+        self.assertIsNone(working[1]["open_qty"])
+
+    def test_us_working_orders(self) -> None:
+        from us_stock_live.trading import check_fills
+
+        rows = [
+            dict(_kis_row("0030200001", "ERX", ord_qty=3, ccld_qty=0, nccs_qty=3, status="전송"), sll_buy_dvsn_cd="01"),
+            _kis_row("0030200002", "IBB", ord_qty=1, ccld_qty=1, nccs_qty=0, status="완료"),
+            _kis_row("0030200003", "UYM", ord_qty=9, ccld_qty=0, nccs_qty=0, status="완료", reject="DFD 주문종료 취소"),
+            _kis_row("0030200004", "ROM", ord_qty=4, ccld_qty=1, nccs_qty=3, status="접수"),
+        ]
+        working = check_fills.working_orders(rows)
+        self.assertEqual([order["order_no"] for order in working], ["0030200001", "0030200004"])
+        self.assertEqual((working[0]["side"], working[0]["open_qty"], working[0]["status_name"]), ("sell", 3.0, "전송"))
+
+    def test_kr_query_reads_today_and_more_pages(self) -> None:
+        from kr_stock_live.trading import check_fills
+
+        calls: list[dict] = []
+
+        class Client:
+            def domestic_order_history(self, **kwargs: object) -> dict:
+                calls.append(kwargs)
+                kwargs["response_headers"]["tr_cont"] = "M"
+                row = _kr_row("1", "069500", ord_dt="20261202", ord_qty=5, ccld_qty=5, rmn_qty=0)
+                return {"rt_cd": "0", "output1": [row], "output2": {}}
+
+        check = check_fills.query_open_orders(Client(), today="20261202")
+        self.assertEqual((calls[0]["start_date"], calls[0]["end_date"], calls[0]["fill_filter"]), ("20261202", "20261202", "00"))
+        self.assertTrue(check["more_pages"])
+        self.assertEqual(check["working_orders"], [])
+
+    def test_us_query_covers_local_and_us_dates_on_every_exchange(self) -> None:
+        from us_stock_live.trading import check_fills
+
+        row = _kis_row("0030200001", "ERX", ord_qty=3, ccld_qty=0, nccs_qty=3, status="전송")
+        calls: list[dict] = []
+
+        class Client:
+            def overseas_order_history(self, **kwargs: object) -> dict:
+                calls.append(kwargs)
+                kwargs["response_headers"]["tr_cont"] = "D"
+                return {"rt_cd": "0", "output": [dict(row)]}  # the NASD query also returns AMEX orders
+
+        with patch.object(check_fills.time, "sleep"):
+            check = check_fills.query_open_orders(Client(), exchange_codes=["AMEX", "amex", ""], now=datetime(2026, 12, 2, 0, 10))
+        self.assertEqual(sorted(call["exchange_code"] for call in calls), ["AMEX", "NASD"])
+        self.assertEqual({(call["start_date"], call["end_date"]) for call in calls}, {("20261201", "20261202")})
+        self.assertFalse(check["more_pages"])
+        self.assertEqual([order["order_no"] for order in check["working_orders"]], ["0030200001"])
+
+
+def _kr_sell_plan(root: Path) -> Path:
+    profile = root / "profile.json"
+    write_json(profile, {"kis": {"account_profile": "default"}})
+    plan = root / "20261202_091010_sell_plan.json"
+    rows = [
+        {"symbol": symbol, "action": "sell", "order_qty": qty, "price_krw": 10000.0, "price_tick_unit": 5}
+        for symbol, qty in (("069500", 3), ("446690", 2), ("395270", 4))
+    ]
+    write_json(
+        plan,
+        {
+            "plan_id": "plan_test",
+            "plan_hash": "hash",
+            "profile_json": str(profile),
+            "phase": "sell",
+            "rebalance_allowed": True,
+            "last_change_timestamp": "2026-11-28",
+            "rows": rows,
+        },
+    )
+    return plan
+
+
+class KrExecutePlanSafetyTest(unittest.TestCase):
+    """LIVE-002 (domestic): the report is on disk around every order; unknown outcomes stop the run."""
+
+    def _run(self, directory: str, *, outcomes: list, history_rows: tuple = (), history_error: BaseException | None = None,
+             tr_cont: str = "D", execute: bool = True) -> dict:
+        from kr_stock_live.trading import execute_plan
+
+        root = Path(directory)
+        plan = _kr_sell_plan(root)
+        report_path = root / "20261202_091012_sell_execution.json"
+        seen: list[list[str]] = []
+        orders: list[dict] = []
+
+        class Client:
+            def __init__(self, config: object) -> None:
+                pass
+
+            def issue_access_token(self) -> str:
+                return "token"
+
+            def domestic_order_history(self, **kwargs: object) -> dict:
+                if history_error is not None:
+                    raise history_error
+                kwargs["response_headers"]["tr_cont"] = tr_cont
+                return {"rt_cd": "0", "output1": list(history_rows), "output2": {}}
+
+            def domestic_order(self, **kwargs: object) -> dict:
+                seen.append([order["status"] for order in read_json(report_path)["submitted_orders"]])
+                orders.append(kwargs)
+                outcome = outcomes[len(orders) - 1]
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+        argv = ["execute_plan.py", "--plan-json", str(plan), "--state-json", str(root / "state.json"),
+                "--output-json", str(report_path), "--order-style", "market"]
+        if execute:
+            argv += ["--execute", "--confirm-live", "--ignore-market-hours"]
+        with patch.object(sys, "argv", argv), patch.object(execute_plan, "KRKISClient", Client), patch.object(
+            execute_plan, "load_kr_kis_config", return_value=SimpleNamespace(env="live")
+        ), patch.object(execute_plan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                code: object = execute_plan.main()
+            except KeyboardInterrupt:
+                code = "interrupted"
+        state_path = root / "state.json"
+        return {
+            "code": code,
+            "report": read_json(report_path),
+            "seen": seen,
+            "orders": orders,
+            "state": read_json(state_path) if state_path.exists() else None,
+        }
+
+    def test_lost_reply_stops_sending_and_each_step_is_on_disk(self) -> None:
+        from live_common.kis_base import KISOutcomeUnknownError
+
+        lost = KISOutcomeUnknownError("KIS reply lost after sending: TimeoutError: The read operation timed out")
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run(directory, outcomes=[dict(KIS_ORDER_OK), lost, dict(KIS_ORDER_OK)])
+        report = result["report"]
+        self.assertEqual(result["code"], 1)
+        # Before each order left, the report on disk already named it.
+        self.assertEqual(result["seen"], [["sending"], ["submitted", "sending"]])
+        self.assertEqual(len(result["orders"]), 2)  # the third order was not sent
+        self.assertEqual([order["status"] for order in report["submitted_orders"]], ["submitted", "uncertain"])
+        self.assertEqual(report["submitted_orders"][0]["order_no"], "0006469700")
+        self.assertEqual((report["submission_status"], report["stopped_reason"], report["unsent_order_count"]),
+                         ("stopped", "order_outcome_unknown", 1))
+        self.assertEqual(report["open_order_check"]["status"], "clear")
+        self.assertEqual(result["state"]["plans"]["plan_test"]["status"], "submitted")
+
+    def test_hard_stop_leaves_the_order_marked_sending(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run(directory, outcomes=[dict(KIS_ORDER_OK), KeyboardInterrupt()])
+        self.assertEqual(result["code"], "interrupted")
+        self.assertEqual([order["status"] for order in result["report"]["submitted_orders"]], ["submitted", "sending"])
+        self.assertEqual(result["report"]["submission_status"], "submitting")
+
+    def test_working_order_at_broker_blocks_every_order(self) -> None:
+        today = datetime.now().strftime("%Y%m%d")
+        working = _kr_row("0006500001", "069500", ord_dt=today, ord_qty=3, ccld_qty=0, rmn_qty=3)
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run(directory, outcomes=[], history_rows=(working,))
+        report = result["report"]
+        self.assertEqual((result["code"], result["orders"], report["submitted_orders"]), (2, [], []))
+        self.assertEqual(report["blocked_reasons"], ["open_orders_at_broker"])
+        self.assertEqual(report["open_order_check"]["working_orders"][0]["order_no"], "0006500001")
+        self.assertIsNone(result["state"])
+
+    def test_unreadable_or_incomplete_order_list_blocks(self) -> None:
+        cases = (({"history_error": TimeoutError("timed out")}, "open_order_check_failed"),
+                 ({"tr_cont": "M"}, "open_order_check_incomplete"))
+        for kwargs, reason in cases:
+            with self.subTest(reason), tempfile.TemporaryDirectory() as directory:
+                result = self._run(directory, outcomes=[], **kwargs)
+            self.assertEqual((result["code"], result["orders"], result["report"]["blocked_reason"]), (2, [], reason))
+
+    def test_dry_run_sends_nothing_and_skips_the_check(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run(directory, outcomes=[], history_error=AssertionError("must not query"), execute=False)
+        self.assertEqual(result["code"], 0)
+        self.assertEqual([order["status"] for order in result["report"]["submitted_orders"]], ["dry_run"] * 3)
+        self.assertNotIn("open_order_check", result["report"])
+        self.assertIsNone(result["state"])
+
+
+class UsExecutePlanSafetyTest(unittest.TestCase):
+    """LIVE-002 (overseas): same records and checks with the overseas order list."""
+
+    def _run(self, directory: str, *, outcomes: list, history_rows: tuple = ()) -> dict:
+        from us_stock_live.trading import execute_plan
+
+        root = Path(directory)
+        profile = root / "profile.json"
+        write_json(profile, {"kis": {"default_balance_exchange": "AMEX", "symbols": {"QQQ": {"balance_exchange": "NASD"}}}})
+        plan = root / "20261202_234110_buy_plan.json"
+        write_json(
+            plan,
+            {
+                "plan_id": "plan_us",
+                "profile_json": str(profile),
+                "phase": "buy",
+                "rebalance_allowed": True,
+                "last_change_timestamp": "2026-11-28",
+                "rows": [
+                    {"symbol": "ERX", "action": "buy", "order_qty": 3, "price_usd": 95.0},
+                    {"symbol": "QQQ", "action": "buy", "order_qty": 1, "price_usd": 500.0},
+                ],
+            },
+        )
+        report_path = root / "20261202_234112_buy_execution.json"
+        exchanges: list[str] = []
+        orders: list[dict] = []
+
+        class Client:
+            def __init__(self, config: object) -> None:
+                pass
+
+            def issue_access_token(self) -> str:
+                return "token"
+
+            def overseas_order_history(self, **kwargs: object) -> dict:
+                exchanges.append(str(kwargs["exchange_code"]))
+                kwargs["response_headers"]["tr_cont"] = "D"
+                return {"rt_cd": "0", "output": list(history_rows)}
+
+            def overseas_order(self, **kwargs: object) -> dict:
+                orders.append(kwargs)
+                outcome = outcomes[len(orders) - 1]
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+        argv = ["execute_plan.py", "--plan-json", str(plan), "--state-json", str(root / "state.json"),
+                "--output-json", str(report_path), "--execute", "--confirm-live", "--ignore-market-hours"]
+        with patch.object(sys, "argv", argv), patch.object(execute_plan, "KISClient", Client), patch.object(
+            execute_plan, "load_kis_config", return_value=SimpleNamespace(env="live")
+        ), patch.object(execute_plan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            code = execute_plan.main()
+        return {"code": code, "report": read_json(report_path), "exchanges": exchanges, "orders": orders}
+
+    def test_unexpected_failure_after_send_counts_as_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run(directory, outcomes=[RuntimeError("failed after the request left")])
+        self.assertEqual(result["code"], 1)
+        self.assertEqual(len(result["orders"]), 1)
+        self.assertEqual([order["status"] for order in result["report"]["submitted_orders"]], ["uncertain"])
+        self.assertEqual(sorted(set(result["exchanges"])), ["AMEX", "NASD"])
+
+    def test_working_order_at_broker_blocks_every_order(self) -> None:
+        working = _kis_row("0030200001", "ERX", ord_qty=3, ccld_qty=0, nccs_qty=3, status="전송")
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run(directory, outcomes=[], history_rows=(working,))
+        self.assertEqual((result["code"], result["orders"]), (2, []))
+        self.assertEqual(result["report"]["blocked_reasons"], ["open_orders_at_broker"])
+
+
+class AutoRunnerSubmissionRecordTest(unittest.TestCase):
+    """LIVE-002: the runner records a submission before it starts and recovers when it was cut off."""
+
+    ARGS = SimpleNamespace(execute=True, confirm_live=True, ignore_market_hours=False, order_style="limit",
+                           limit_buffer_pct=0.0, sleep_seconds=0.0)
+
+    def _new_phase(self, auto: object, directory: str, statuses: list[str]) -> tuple[bool, list[str], dict, list]:
+        run_dir = Path(directory)
+        plan = run_dir / "plan.json"
+        write_json(plan, {"rebalance_allowed": True, "rows": [{"symbol": "069500", "action": "sell", "order_qty": 3}]})
+        state_path = run_dir / "auto_state.json"
+        phases_on_disk: list[str] = []
+
+        def fake_execution(command: list[str], *, report_path: Path, execute: bool) -> int:
+            phases_on_disk.append(read_json(state_path)["phase"])
+            entries = [{"symbol": "069500", "side": "sell", "qty": 3, "status": status} for status in statuses]
+            write_json(report_path, {"submitted_orders": entries})
+            return 1
+
+        auto_state: dict = {"phase": "idle"}
+        with patch.object(auto, "_build_plan", return_value=plan), patch.object(
+            auto, "_run_execution_command", side_effect=fake_execution
+        ), patch.object(auto, "_write_report") as write_report:
+            stopped = auto._run_new_phase(
+                phase="sell",
+                profile_json=run_dir / "profile.json",
+                state_json=run_dir / "state.json",
+                auto_state=auto_state,
+                auto_state_path=state_path,
+                run_dir=run_dir,
+                args=self.ARGS,
+            )
+        return stopped, phases_on_disk, read_json(state_path), [call.args[1] for call in write_report.call_args_list]
+
+    def test_submission_is_marked_before_orders_and_unknown_outcomes_stop(self) -> None:
+        for auto in (kr_auto, us_auto):
+            with self.subTest(runner=auto.__name__), tempfile.TemporaryDirectory() as directory:
+                stopped, on_disk, state, reports = self._new_phase(auto, directory, ["submitted", "uncertain"])
+                self.assertTrue(stopped)
+                self.assertEqual(on_disk, ["sell_submitting"])
+                self.assertEqual((state["phase"], state["sell_submit_status"], state["reason"]),
+                                 ("sell_submitted", "partial_submitted", "sell_orders_uncertain"))
+            with self.subTest(runner=auto.__name__, only_unknown=True), tempfile.TemporaryDirectory() as directory:
+                stopped, _, state, reports = self._new_phase(auto, directory, ["uncertain"])
+                self.assertEqual((state["phase"], state["sell_submit_status"], state["reason"]),
+                                 ("idle", "uncertain", "sell_orders_uncertain"))
+                self.assertEqual((reports[-1]["action"], reports[-1]["reason"]), ("blocked", "sell_orders_uncertain"))
+
+    def test_report_with_only_unknown_outcomes_does_not_crash_the_runner(self) -> None:
+        done = subprocess.CompletedProcess(["execute_plan.py"], 1, stdout="{}", stderr="")
+        for auto in (kr_auto, us_auto):
+            with self.subTest(runner=auto.__name__), tempfile.TemporaryDirectory() as directory:
+                report = Path(directory) / "execution.json"
+                write_json(report, {"submitted_orders": [{"status": "uncertain"}]})
+                with patch.object(auto.subprocess, "run", return_value=done), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(auto._run_execution_command(["x"], report_path=report, execute=True), 1)
+                # Definite failures only still stop the runner as before.
+                write_json(report, {"submitted_orders": [{"status": "error"}]})
+                with patch.object(auto.subprocess, "run", return_value=done), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        auto._run_execution_command(["x"], report_path=report, execute=True)
+
+    def _resume(self, auto: object, directory: str, entries: list[dict] | None) -> tuple[list[str], dict]:
+        """main() after a run that stopped in sell_submitting; entries=None leaves no execution report."""
+        run_dir = Path(directory)
+        execution = run_dir / "20261202_091012_sell_execution.json"
+        if entries is not None:
+            write_json(execution, {"submission_status": "submitting", "submitted_orders": entries})
+        write_json(run_dir / "auto_state.json", {"phase": "sell_submitting", "sell_execution": str(execution)})
+        phases: list[str] = []
+
+        def fake_new_phase(*, phase: str, **_: object) -> bool:
+            phases.append(phase)
+            return False
+
+        argv = ["run_auto_rebalance.py", "--execute", "--run-dir", str(run_dir), "--state-json", str(run_dir / "s.json")]
+        with patch.object(sys, "argv", argv), patch.object(
+            auto, "resolve_profile_reference", return_value=(run_dir / "profile.json", None)
+        ), patch.object(auto, "_update_cache"), patch.object(auto, "_run_new_phase", side_effect=fake_new_phase), patch.object(
+            auto, "_write_report"
+        ), patch.object(auto, "_handle_pending_with_retries") as pending, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(auto.main(), 0)
+        pending.assert_not_called()
+        return phases, read_json(run_dir / "auto_state.json")
+
+    def test_interrupted_submission_is_recorded_then_planned_again(self) -> None:
+        for auto in (kr_auto, us_auto):
+            with self.subTest(runner=auto.__name__), tempfile.TemporaryDirectory() as directory:
+                phases, state = self._resume(auto, directory, [{"symbol": "069500", "side": "sell", "qty": 3, "status": "sending"}])
+                self.assertEqual(phases, ["sell", "buy"])
+                self.assertEqual(state["interrupted_submission"]["phase"], "sell")
+                self.assertTrue(state["interrupted_submission"]["execution"].endswith("20261202_091012_sell_execution.json"))
+
+    def test_run_stopped_before_its_first_order_is_not_flagged(self) -> None:
+        for auto in (kr_auto, us_auto):
+            for entries in (None, []):
+                with self.subTest(runner=auto.__name__, report=entries), tempfile.TemporaryDirectory() as directory:
+                    phases, state = self._resume(auto, directory, entries)
+                    self.assertEqual(phases, ["sell", "buy"])
+                    self.assertNotIn("interrupted_submission", state)
+
+
+class PreviewRunDirTest(unittest.TestCase):
+    """LIVE-008: a preview must not replace the pending state of the live run folder."""
+
+    def test_preview_leaves_the_live_pending_state_alone(self) -> None:
+        for auto, market in ((kr_auto, "kr_stock_live"), (us_auto, "us_stock_live")):
+            with self.subTest(runner=auto.__name__), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                live_dir = root / market / ".cache" / "runs" / "profile" / "auto"
+                pending = {"phase": "sell_submitted", "sell_execution": "x_sell_execution.json", "sell_submit_status": "submitted"}
+                write_json(live_dir / "auto_state.json", pending)
+                plan = root / "plan.json"
+                write_json(plan, {"rebalance_allowed": True, "rows": [{"symbol": "069500", "action": "sell", "order_qty": 3}]})
+
+                def fake_execution(command: list[str], *, report_path: Path, execute: bool) -> int:
+                    write_json(report_path, {"submitted_orders": [{"symbol": "069500", "side": "sell", "qty": 3, "status": "dry_run"}]})
+                    return 0
+
+                argv = ["run_auto_rebalance.py", "--state-json", str(root / "state.json"), "--skip-cache-update"]
+                with patch.object(sys, "argv", argv), patch.object(auto, "ROOT_DIR", root), patch.object(
+                    auto, "resolve_profile_reference", return_value=(root / "profile.json", None)
+                ), patch.object(auto, "_build_plan", return_value=plan), patch.object(
+                    auto, "_run_execution_command", side_effect=fake_execution
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(auto.main(), 0)
+                self.assertEqual(read_json(live_dir / "auto_state.json"), pending)
+                self.assertEqual(sorted(path.name for path in live_dir.iterdir()), ["auto_state.json"])
+                preview_state = read_json(live_dir.parent / "preview" / "auto_state.json")
+                self.assertEqual((preview_state["phase"], preview_state["execute"]), ("dry_run", False))
+
+    def test_run_folders(self) -> None:
+        from live_common import notify_live_result as notify
+
+        profile = Path("configs/profile.json")
+        for auto in (kr_auto, us_auto):
+            with self.subTest(runner=auto.__name__):
+                self.assertEqual(auto._run_dir(profile, "", execute=True).name, "auto")
+                self.assertEqual(auto._run_dir(profile, "", execute=False).name, "preview")
+                self.assertEqual(auto._run_dir(profile, str(Path.cwd() / "chosen"), execute=False).name, "chosen")
+        self.assertEqual(notify._run_dir("kr", profile, "preview").name, "preview")
+        self.assertEqual(notify._run_dir("us", profile, "live").name, "auto")
+        self.assertEqual(notify._run_dir("us", profile).name, "auto")
+
+
+class LiveNotificationSubmissionSafetyTest(unittest.TestCase):
+    """LIVE-002 messages: blocked by working orders, unknown outcomes, interrupted runs."""
+
+    RUN_TS = LiveNotificationMessageTest.RUN_TS
+    _message = LiveNotificationMessageTest._message
+    assert_no_money = LiveNotificationMessageTest.assert_no_money
+
+    def test_open_orders_at_broker_are_listed(self) -> None:
+        name = "20261120_234109_buy_execution.json"
+        files = {
+            name: {
+                "submitted_orders": [],
+                "blocked_reason": "open_orders_at_broker",
+                "open_order_check": {"working_orders": [{"symbol": "ERX", "side": "sell", "open_qty": 3.0, "order_no": "1"}]},
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            report = {"action": "blocked", "phase": "buy", "reason": "open_orders_at_broker",
+                      "execution": str(Path(directory) / "run" / name)}
+            message = self._message(directory, report=report, files=files)
+        self.assertTrue(message.startswith("⚠️ 해외 주식 · 미체결 주문 있음 · 주문 보류"))
+        self.assertIn("미체결  ERX 매도 3주", message)
+        self.assertIn("할 일  한투 앱에서 미체결 주문 확인", message)
+        self.assert_no_money(message)
+
+    def test_unknown_outcome_is_flagged(self) -> None:
+        files = {
+            "20261120_234109_sell_execution.json": {
+                "submitted_orders": [
+                    {"symbol": "UYM", "side": "sell", "qty": 9, "order_no": "1", "status": "submitted"},
+                    {"symbol": "ERX", "side": "sell", "qty": 3, "status": "uncertain", "error": "KIS reply lost after sending"},
+                ]
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = self._message(directory, report={"action": "blocked", "reason": "sell_orders_uncertain"}, files=files)
+        with tempfile.TemporaryDirectory() as directory:
+            submitted = self._message(directory, report={"action": "submitted", "reason": "sell_orders_uncertain"}, files=files)
+        self.assertTrue(blocked.startswith("⚠️ 해외 주식 · 주문 접수 확인 필요"))
+        self.assertTrue(submitted.startswith("⚠️ 해외 주식 · 주문 제출"))
+        for message in (blocked, submitted):
+            self.assertIn("매도  UYM 9주 · ERX 3주 (접수 확인 필요)", message)
+            self.assertIn("다음 실행은 증권사 주문 내역을 먼저 확인합니다", message)
+            self.assertIn("할 일  한투 앱에서 주문 확인", message)
+            self.assert_no_money(message)
+
+    def test_interrupted_run_is_mentioned(self) -> None:
+        files = {"auto_state.json": {"phase": "idle", "interrupted_submission": {"phase": "sell"}}}
+        with tempfile.TemporaryDirectory() as directory:
+            message = self._message(directory, report={"action": "noop", "reason": "no_sell_or_buy_orders"}, files=files)
+        self.assertTrue(message.startswith("⚠️ 해외 주식 · 매매 없음"))
+        self.assertIn("이전 실행이 주문 도중 멈췄습니다", message)
+        self.assertIn("할 일  한투 앱에서 주문 확인", message)
 
 
 if __name__ == "__main__":

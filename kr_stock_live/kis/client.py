@@ -227,6 +227,7 @@ class KRKISClient(KISBaseClient):
         order_no: str = "",
         ctx_area_fk100: str = "",
         ctx_area_nk100: str = "",
+        response_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         tr_id = "TTTC0081R" if self.is_live else "VTTC0081R"
         return self.get(
@@ -249,4 +250,5 @@ class KRKISClient(KISBaseClient):
                 "CTX_AREA_FK100": ctx_area_fk100,
                 "CTX_AREA_NK100": ctx_area_nk100,
             },
+            response_headers=response_headers,
         )

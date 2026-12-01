@@ -292,6 +292,84 @@ def _summarize_order_fill(rows: list[dict[str, Any]], order: dict[str, Any], *, 
     }
 
 
+def _working_order_summary(row: dict[str, Any], open_qty: float | None) -> dict[str, Any]:
+    return {
+        "symbol": next(iter(sorted(_symbol_candidates(row))), ""),
+        "side": {"01": "sell", "02": "buy"}.get(str(row.get("sll_buy_dvsn_cd") or "").strip(), ""),
+        "order_no": str(row.get("odno") or row.get("ODNO") or "").strip(),
+        "original_order_no": str(row.get("orgn_odno") or "").strip(),
+        "order_date": str(row.get("ord_dt") or "").strip(),
+        "order_time": str(row.get("ord_tmd") or "").strip(),
+        "order_qty": _first_number(row, ["ft_ord_qty", "FT_ORD_QTY", "ord_qty", "ORD_QTY"]),
+        "open_qty": open_qty,
+        "status_name": str(row.get("prcs_stat_name") or "").strip(),
+    }
+
+
+def working_orders(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Orders that may still be working at the exchange (LIVE-002 open-order check).
+
+    A day order that ended (filled, expired, cancelled or rejected) has no unfilled quantity
+    left. A row whose unfilled quantity cannot be read counts as working, so an unexpected
+    reply blocks new orders instead of letting them through.
+    """
+    working = []
+    for row in rows:
+        open_qty = _first_number(row, OPEN_QTY_KEYS)
+        if open_qty is not None and open_qty <= 0:
+            continue
+        working.append(_working_order_summary(row, open_qty))
+    return working
+
+
+def query_open_orders(
+    client: KISClient,
+    *,
+    exchange_codes: list[str],
+    sleep_seconds: float = 1.2,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Read the account's recent orders and list those still working.
+
+    The window is yesterday to today on the local (KST) clock, which holds the current US
+    session's orders whether KIS dates them by local or US date. NASD is always queried, since
+    it also returns orders of the other US exchanges. ``more_pages`` is true when any query
+    reports further pages (tr_cont F or M).
+    """
+    now = now or datetime.now()
+    start_date = (now - timedelta(days=1)).strftime("%Y%m%d")
+    end_date = now.strftime("%Y%m%d")
+    codes = sorted({"NASD", *(str(code).strip().upper() for code in exchange_codes if str(code).strip())})
+    rows: list[dict[str, Any]] = []
+    queries: list[dict[str, Any]] = []
+    for index, exchange_code in enumerate(codes):
+        if index:
+            time.sleep(max(sleep_seconds, 0.0))
+        headers: dict[str, str] = {}
+        payload = client.overseas_order_history(
+            start_date=start_date,
+            end_date=end_date,
+            symbol="%",
+            exchange_code=exchange_code,
+            fill_filter="00",
+            sort_order="DS",
+            response_headers=headers,
+        )
+        next_rows = _history_rows(payload)
+        rows.extend(next_rows)
+        tr_cont = str(headers.get("tr_cont") or "").strip().upper()
+        queries.append({"exchange_code": exchange_code, "row_count": len(next_rows), "tr_cont": tr_cont})
+    rows = _dedupe_rows(rows)
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "queries": queries,
+        "row_count": len(rows),
+        "more_pages": any(query["tr_cont"] in {"F", "M"} for query in queries),
+        "working_orders": working_orders(rows),
+    }
+
+
 def main() -> int:
     args = build_parser().parse_args()
     execution = read_json(_resolve_path(args.execution_json)) if args.execution_json else None

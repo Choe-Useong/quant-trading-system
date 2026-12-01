@@ -14,8 +14,10 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from live_common.kis_base import KISOutcomeUnknownError
 from us_stock_live.kis.client import KISClient, KISError, load_kis_config, redacted_account
 from us_stock_live.strategy.target_weights import _resolve_path
+from us_stock_live.trading.check_fills import query_open_orders
 from us_stock_live.trading.state import (
     load_state,
     mark_plan_submitted,
@@ -24,6 +26,7 @@ from us_stock_live.trading.state import (
     state_path_for_profile,
     write_json,
 )
+from live_common.state import UNCERTAIN_ORDER_STATUSES as UNCERTAIN_STATUSES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -118,6 +121,48 @@ def build_execution_report(
     }
 
 
+def _report_path(output_json: str, plan_path: Path, *, execute: bool) -> Path | None:
+    """Where the execution report is written; an executing run always writes one (LIVE-002)."""
+    if output_json:
+        return _resolve_path(output_json)
+    if execute:
+        return plan_path.with_name(f"{plan_path.stem}_execution_{datetime.now():%Y%m%d_%H%M%S}.json")
+    return None
+
+
+def _open_order_exchange_codes(profile: dict[str, Any], orders: list[dict[str, Any]]) -> list[str]:
+    kis = profile.get("kis") or {}
+    codes = {str(kis.get("default_balance_exchange") or "AMEX")}
+    codes.update(str(setting.get("balance_exchange") or "") for setting in (kis.get("symbols") or {}).values())
+    codes.update(_order_exchange(profile, str(row.get("symbol") or "")) for row in orders)
+    return sorted(code for code in codes if code)
+
+
+def _open_order_check(
+    client: KISClient,
+    *,
+    exchange_codes: list[str],
+    sleep_seconds: float,
+) -> tuple[dict[str, Any], list[str]]:
+    """Broker-side check before the first order (LIVE-002).
+
+    Any order still working at the broker blocks new orders, whether or not a local record
+    names it: a new plan from current holdings and cash would repeat it. A check that cannot
+    run, or reads an incomplete order list, also blocks.
+    """
+    try:
+        check = query_open_orders(client, exchange_codes=exchange_codes, sleep_seconds=sleep_seconds)
+    except Exception as exc:  # The check must not let orders through when it fails.
+        return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}, ["open_order_check_failed"]
+    blockers = []
+    if check["more_pages"]:
+        blockers.append("open_order_check_incomplete")
+    if check["working_orders"]:
+        blockers.append("open_orders_at_broker")
+    check["status"] = "blocked" if blockers else "clear"
+    return check, blockers
+
+
 def main() -> int:
     args = build_parser().parse_args()
     plan_path = _resolve_path(args.plan_json)
@@ -149,6 +194,25 @@ def main() -> int:
 
     client = KISClient(config)
     client.issue_access_token()
+    report_path = _report_path(args.output_json, plan_path, execute=args.execute)
+    if args.execute:
+        check, check_blockers = _open_order_check(
+            client,
+            exchange_codes=_open_order_exchange_codes(profile, report["orders"]),
+            sleep_seconds=args.sleep_seconds,
+        )
+        report["open_order_check"] = check
+        if check_blockers:
+            report["blocked_reasons"] = check_blockers
+            report["blocked_reason"] = check_blockers[0]
+            write_json(report_path, report)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 2
+        # The report is on disk before the first order leaves and after every reply, so an
+        # interrupted run leaves a record of what may have been sent.
+        report["submission_status"] = "submitting"
+        write_json(report_path, report)
+        time.sleep(max(args.sleep_seconds, 0.0))
     for index, row in enumerate(report["orders"]):
         if index:
             time.sleep(max(args.sleep_seconds, 0.0))
@@ -165,37 +229,55 @@ def main() -> int:
             "limit_price": limit_price,
             "dry_run": not args.execute,
         }
-        if args.execute:
-            try:
-                response = client.overseas_order(
-                    side=side,
-                    symbol=symbol,
-                    qty=qty,
-                    limit_price=limit_price,
-                    exchange_code=exchange,
-                    order_division="00",
-                )
-                submitted["status"] = "submitted"
-                submitted["order_no"] = _order_no(response)
-                submitted["response"] = response
-            except KISError as exc:
-                submitted["status"] = "error"
-                submitted["error"] = str(exc)
-        else:
-            submitted["status"] = "dry_run"
         report["submitted_orders"].append(submitted)
+        if not args.execute:
+            submitted["status"] = "dry_run"
+            continue
+        submitted["status"] = "sending"
+        write_json(report_path, report)
+        try:
+            response = client.overseas_order(
+                side=side,
+                symbol=symbol,
+                qty=qty,
+                limit_price=limit_price,
+                exchange_code=exchange,
+                order_division="00",
+            )
+            submitted["status"] = "submitted"
+            submitted["order_no"] = _order_no(response)
+            submitted["response"] = response
+        except KISOutcomeUnknownError as exc:
+            submitted["status"] = "uncertain"
+            submitted["error"] = str(exc)
+        except KISError as exc:
+            submitted["status"] = "error"
+            submitted["error"] = str(exc)
+        except Exception as exc:  # The order may have left before the failure.
+            submitted["status"] = "uncertain"
+            submitted["error"] = f"{type(exc).__name__}: {exc}"
+        write_json(report_path, report)
+        if submitted["status"] == "uncertain":
+            # Stop: the next run reads the broker's order list before any new order.
+            report["stopped_reason"] = "order_outcome_unknown"
+            break
 
-    if args.execute and any(order.get("status") == "submitted" for order in report["submitted_orders"]):
+    if args.execute:
+        report["submission_status"] = "stopped" if report.get("stopped_reason") else "complete"
+        report["unsent_order_count"] = len(report["orders"]) - len(report["submitted_orders"])
+    if report_path is not None:
+        write_json(report_path, report)
+    statuses = [str(order.get("status") or "") for order in report["submitted_orders"]]
+    if args.execute and any(status == "submitted" or status in UNCERTAIN_STATUSES for status in statuses):
         profile_json = _resolve_path(plan["profile_json"])
         state_path = _resolve_path(args.state_json) if args.state_json else state_path_for_profile(profile_json)
         state = load_state(state_path)
         state = mark_plan_submitted(state, plan, execution_report=report)
         write_json(state_path, state)
 
-    if args.output_json:
-        write_json(_resolve_path(args.output_json), report)
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if not any(order.get("status") == "error" for order in report["submitted_orders"]) else 1
+    failed = any(status == "error" or status in UNCERTAIN_STATUSES for status in statuses)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

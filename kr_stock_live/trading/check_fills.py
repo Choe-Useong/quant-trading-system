@@ -228,6 +228,59 @@ def _summarize_order_fill(
     }
 
 
+def _working_order_summary(row: dict[str, Any], open_qty: float | None) -> dict[str, Any]:
+    return {
+        "symbol": next(iter(sorted(_symbol_candidates(row))), ""),
+        "side": {"01": "sell", "02": "buy"}.get(str(row.get("sll_buy_dvsn_cd") or "").strip(), ""),
+        "order_no": str(row.get("odno") or row.get("ODNO") or "").strip(),
+        "original_order_no": str(row.get("orgn_odno") or "").strip(),
+        "order_date": str(row.get("ord_dt") or row.get("ORD_DT") or "").strip(),
+        "order_time": str(row.get("ord_tmd") or "").strip(),
+        "order_qty": _first_number(row, ["ord_qty", "ORD_QTY"]),
+        "open_qty": open_qty,
+    }
+
+
+def working_orders(rows: list[dict[str, Any]], *, today: str) -> list[dict[str, Any]]:
+    """Orders that may still be working at the exchange (LIVE-002 open-order check).
+
+    Regular-session domestic orders are day orders, so only today's orders can work. A row
+    whose remaining quantity cannot be read counts as working, so an unexpected reply blocks
+    new orders instead of letting them through.
+    """
+    working = []
+    for row in rows:
+        order_date = str(row.get("ord_dt") or row.get("ORD_DT") or "").strip()
+        if order_date and order_date != today:
+            continue
+        open_qty = _first_number(row, OPEN_QTY_KEYS)
+        if open_qty is not None and open_qty <= 0:
+            continue
+        working.append(_working_order_summary(row, open_qty))
+    return working
+
+
+def query_open_orders(client: KRKISClient, *, today: str | None = None) -> dict[str, Any]:
+    """Read today's orders of the account and list those still working.
+
+    ``more_pages`` is true when KIS reports further pages (tr_cont F or M); the rows read
+    are then incomplete and the caller must not treat the account as clear.
+    """
+    today = today or _today_yyyymmdd()
+    headers: dict[str, str] = {}
+    payload = client.domestic_order_history(start_date=today, end_date=today, fill_filter="00", response_headers=headers)
+    rows = _history_rows(payload)
+    tr_cont = str(headers.get("tr_cont") or "").strip().upper()
+    return {
+        "start_date": today,
+        "end_date": today,
+        "row_count": len(rows),
+        "tr_cont": tr_cont,
+        "more_pages": tr_cont in {"F", "M"},
+        "working_orders": working_orders(rows, today=today),
+    }
+
+
 def _account_profile_from_execution(execution: dict[str, Any] | None, explicit: str) -> str:
     if explicit:
         return explicit

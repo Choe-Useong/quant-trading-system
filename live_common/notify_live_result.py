@@ -20,6 +20,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from live_common.notify import send_notification
+from live_common.state import UNCERTAIN_ORDER_STATUSES
 
 KR_ETF_MASTER = ROOT_DIR / "data" / "kr_etfs" / "raw" / "etf_master.parquet"
 STAMP_RE = re.compile(r"^(\d{8}_\d{6})_(sell|buy)_(execution|fills)\.json$")
@@ -75,8 +76,10 @@ def _base_dir(runner: str) -> Path:
     return ROOT_DIR / ("kr_stock_live" if runner == "kr" else "us_stock_live")
 
 
-def _run_dir(runner: str, profile_json: Path) -> Path:
-    return _base_dir(runner) / ".cache" / "runs" / profile_json.stem / "auto"
+def _run_dir(runner: str, profile_json: Path, mode: str = "live") -> Path:
+    # Previews write to their own folder (LIVE-008).
+    folder = "preview" if str(mode).lower() == "preview" else "auto"
+    return _base_dir(runner) / ".cache" / "runs" / profile_json.stem / folder
 
 
 def _latest_snapshot_path(runner: str, profile_json: Path) -> Path:
@@ -184,8 +187,12 @@ def _orders_from_execution(path: Path) -> list[dict[str, Any]]:
     return [
         order
         for order in report.get("submitted_orders") or []
-        if str(order.get("status") or "").lower() in {"submitted", "dry_run"}
+        if str(order.get("status") or "").lower() in {"submitted", "dry_run", *UNCERTAIN_ORDER_STATUSES}
     ]
+
+
+def _is_uncertain(order: dict[str, Any]) -> bool:
+    return str(order.get("status") or "").lower() in UNCERTAIN_ORDER_STATUSES
 
 
 def _run_orders(run_dir: Path, run_ts: datetime | None) -> list[dict[str, Any]]:
@@ -205,7 +212,9 @@ def _order_lines(runner: str, orders: list[dict[str, Any]], fill_states: dict[st
                 continue
             text = f"{_display_symbol(runner, order.get('symbol'))} {_qty_text(order.get('qty'))}"
             state = fill_states.get(str(order.get("order_no") or "").strip())
-            if state == "closed_unfilled":
+            if _is_uncertain(order):
+                text += " (접수 확인 필요)"
+            elif state == "closed_unfilled":
                 text += " (미체결 종료)"
             elif state in {"open", "not_found"}:
                 text += " (체결 대기)"
@@ -213,6 +222,27 @@ def _order_lines(runner: str, orders: list[dict[str, Any]], fill_states: dict[st
         if parts:
             lines.append(f"{label}  " + " · ".join(parts))
     return lines
+
+
+def _open_order_line(runner: str, execution: str) -> str | None:
+    """Orders the broker still works on, from a run blocked by the open-order check (LIVE-002)."""
+    report = _read_json(_resolve_path(execution)) if execution else None
+    working = ((report or {}).get("open_order_check") or {}).get("working_orders") or []
+    parts = []
+    for order in working[:5]:
+        side = {"sell": "매도", "buy": "매수"}.get(str(order.get("side") or ""), "")
+        qty = order.get("open_qty")
+        qty_text = _qty_text(qty) if qty is not None else "수량 미확인"
+        parts.append(" ".join(item for item in (_display_symbol(runner, order.get("symbol")), side, qty_text) if item))
+    if len(working) > 5:
+        parts.append(f"외 {len(working) - 5}건")
+    return "미체결  " + " · ".join(parts) if parts else None
+
+
+UNCERTAIN_EXPLANATION = (
+    "주문 응답을 받지 못해 접수 여부를 알 수 없습니다.\n"
+    "남은 주문은 내지 않았고, 다음 실행은 증권사 주문 내역을 먼저 확인합니다."
+)
 
 
 def _holdings_line(runner: str, snapshot: dict[str, Any] | None, stale: bool) -> str | None:
@@ -340,7 +370,7 @@ def _pending_orders(run_dir: Path) -> list[dict[str, Any]]:
 
 def build_message(args: argparse.Namespace) -> str:
     profile_json = _profile_path(args.runner, _resolve_path(args.profile_json))
-    run_dir = _run_dir(args.runner, profile_json)
+    run_dir = _run_dir(args.runner, profile_json, args.mode)
     report_path = run_dir / "latest_auto_report.json"
     snapshot_path = _latest_snapshot_path(args.runner, profile_json)
     run_ts = _parse_run_ts(args.run_ts)
@@ -380,6 +410,24 @@ def build_message(args: argparse.Namespace) -> str:
     elif action == "blocked" and reason.startswith("outside_"):
         weekend = run_ts is not None and run_ts.weekday() >= 5 and args.runner == "kr"
         title = "휴장일" if weekend else "장 시간 아님 · 주문은 다음 실행에서"
+    elif action == "blocked" and reason == "open_orders_at_broker":
+        icon, title = "⚠️", "미체결 주문 있음 · 주문 보류"
+        explanation = (
+            "증권사에 체결되지 않은 주문이 남아 있어 새 주문을 내지 않았습니다.\n"
+            "그 주문이 체결되거나 끝나면 다음 실행에서 이어서 진행합니다."
+        )
+        open_line = _open_order_line(args.runner, str((report or {}).get("execution") or ""))
+        if open_line:
+            explanation = f"{open_line}\n{explanation}"
+        todo = "한투 앱에서 미체결 주문 확인"
+    elif action == "blocked" and reason.startswith("open_order_check"):
+        icon, title = "⚠️", "주문 내역 확인 실패 · 주문 보류"
+        explanation = "증권사 주문 내역을 확인하지 못해 새 주문을 내지 않았습니다.\n다음 실행에서 다시 확인합니다."
+        todo = "다음 실행도 실패하면 확인"
+    elif action == "blocked" and reason.endswith("_orders_uncertain"):
+        icon, title = "⚠️", "주문 접수 확인 필요"
+        explanation = UNCERTAIN_EXPLANATION
+        todo = "한투 앱에서 주문 확인"
     elif action == "blocked":
         icon, title = "⚠️", "주문 보류"
         explanation = f"주문이 나가지 않았습니다 ({reason})."
@@ -394,6 +442,19 @@ def build_message(args: argparse.Namespace) -> str:
         title = "주문 제출" if action == "submitted" else "주문 미리보기"
     else:
         title = "실행 완료"
+
+    if any(_is_uncertain(order) for order in orders) and title != "주문 접수 확인 필요":
+        icon = "❌" if icon == "❌" else "⚠️"
+        explanation = f"{explanation}\n{UNCERTAIN_EXPLANATION}".strip()
+        todo = "한투 앱에서 주문 확인"
+    interrupted = (_read_json(run_dir / "auto_state.json") or {}).get("interrupted_submission")
+    if interrupted and not report_stale:
+        if icon == "✅":
+            icon = "⚠️"
+        note = "이전 실행이 주문 도중 멈췄습니다. 증권사 주문 내역을 확인한 뒤 진행했습니다."
+        explanation = f"{note}\n{explanation}".strip()
+        if todo == "없음":
+            todo = "한투 앱에서 주문 확인"
 
     if snapshot_failed:
         if icon == "✅":

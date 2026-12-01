@@ -17,13 +17,18 @@ if str(ROOT_DIR) not in sys.path:
 from us_stock_live.strategy.target_weights import DEFAULT_PROFILE_JSON, _resolve_path
 from us_stock_live.active_profile import clear_pending_switch, resolve_profile_reference
 from us_stock_live.trading.state import read_json, state_path_for_profile, write_json
+from live_common.state import UNCERTAIN_ORDER_STATUSES
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Scheduler-safe stock-live auto rebalance runner.")
     parser.add_argument("--profile-json", default=str(DEFAULT_PROFILE_JSON), help="Stock-live profile JSON path.")
     parser.add_argument("--state-json", default="", help="Optional rebalance state JSON path.")
-    parser.add_argument("--run-dir", default="", help="Optional output dir. Defaults to us_stock_live/.cache/runs/<profile>/auto.")
+    parser.add_argument(
+        "--run-dir",
+        default="",
+        help="Optional output dir. Defaults to us_stock_live/.cache/runs/<profile>/auto with --execute and .../preview without it.",
+    )
     parser.add_argument("--equity-usd", type=float, default=None, help="Optional equity override for plan generation.")
     parser.add_argument("--cash-usd", type=float, default=None, help="Optional cash override for plan generation.")
     parser.add_argument("--min-order-usd", type=float, default=50.0)
@@ -80,10 +85,11 @@ def _state_json(profile_json: Path, explicit: str) -> Path:
     return _resolve_path(explicit) if explicit else state_path_for_profile(profile_json)
 
 
-def _run_dir(profile_json: Path, explicit: str) -> Path:
+def _run_dir(profile_json: Path, explicit: str, *, execute: bool) -> Path:
     if explicit:
         return _resolve_path(explicit)
-    return ROOT_DIR / "us_stock_live" / ".cache" / "runs" / profile_json.stem / "auto"
+    # A preview keeps its own state and reports, so it never replaces a live run's pending state (LIVE-008).
+    return ROOT_DIR / "us_stock_live" / ".cache" / "runs" / profile_json.stem / ("auto" if execute else "preview")
 
 
 def _auto_state_path(run_dir: Path) -> Path:
@@ -136,7 +142,7 @@ def _run_execution_command(command: list[str], *, report_path: Path, execute: bo
         except (OSError, json.JSONDecodeError):
             report = {}
         submitted = _submitted_orders(report) if execute else _dry_or_submitted_orders(report)
-        if submitted:
+        if submitted or (execute and _uncertain_orders(report)):
             _print_command_summary(result)
             return result.returncode
     if result.stdout:
@@ -338,6 +344,14 @@ def _dry_or_submitted_orders(report: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _uncertain_orders(report: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        order
+        for order in report.get("submitted_orders", [])
+        if str(order.get("status") or "").lower() in UNCERTAIN_ORDER_STATUSES
+    ]
+
+
 def _update_cache(profile_json: Path, *, skip: bool) -> None:
     if skip:
         print("skip_cache_update=True")
@@ -351,14 +365,41 @@ def _build_plan(phase: str, *, profile_json: Path, state_json: Path, run_dir: Pa
     return path
 
 
-def _execute_plan(phase: str, *, plan_path: Path, state_json: Path, run_dir: Path, args: argparse.Namespace) -> Path:
-    path = run_dir / f"{_stamp()}_{phase}_execution.json"
+def _execute_plan(*, plan_path: Path, execution_path: Path, state_json: Path, args: argparse.Namespace) -> Path:
     _run_execution_command(
-        _execute_command(plan_path=plan_path, state_json=state_json, report_path=path, args=args),
-        report_path=path,
+        _execute_command(plan_path=plan_path, state_json=state_json, report_path=execution_path, args=args),
+        report_path=execution_path,
         execute=bool(args.execute),
     )
-    return path
+    return execution_path
+
+
+def _recover_interrupted_submission(*, phase: str, auto_state: dict[str, Any], auto_state_path: Path) -> str:
+    """The previous run stopped while submitting orders (LIVE-002).
+
+    Orders it sent are filled (and part of current holdings), ended, or still working at the
+    broker. execute_plan.py reads the broker's order list before the first new order and
+    orders nothing while any order works, so planning again from holdings cannot repeat one.
+    """
+    side = phase.split("_", 1)[0]
+    execution = str(auto_state.get(f"{side}_execution") or "")
+    try:
+        entries = (_load_json(_resolve_path(execution)) if execution else {}).get("submitted_orders") or []
+    except (OSError, ValueError):
+        entries = None  # Unreadable: assume orders may have been sent.
+    auto_state["phase"] = "idle"
+    if entries == []:
+        # The run stopped before its first order (for example at the token request or the check).
+        auto_state["reason"] = f"{side}_submission_not_started"
+    else:
+        auto_state["interrupted_submission"] = {
+            "phase": side,
+            "execution": execution,
+            "detected_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        auto_state["reason"] = f"{side}_submission_interrupted"
+    _write_auto_state(auto_state_path, auto_state)
+    return "idle"
 
 
 def _check_fills(phase: str, *, execution_path: Path, run_dir: Path, args: argparse.Namespace) -> Path:
@@ -597,21 +638,34 @@ def _run_new_phase(
         _write_auto_state(auto_state_path, auto_state)
         return False
 
-    execution_path = _execute_plan(phase, plan_path=plan_path, state_json=state_json, run_dir=run_dir, args=args)
-    execution = read_json(execution_path)
+    execution_path = run_dir / f"{_stamp()}_{phase}_execution.json"
     auto_state[f"{phase}_execution"] = _rel(execution_path)
+    if args.execute:
+        # Saved before any order leaves, so a run that stops during submission is seen by the next one.
+        auto_state["phase"] = f"{phase}_submitting"
+        auto_state["reason"] = f"{phase}_orders_submitting"
+        _write_auto_state(auto_state_path, auto_state)
+    _execute_plan(plan_path=plan_path, execution_path=execution_path, state_json=state_json, args=args)
+    execution = read_json(execution_path)
     submitted = _submitted_orders(execution) if args.execute else _dry_or_submitted_orders(execution)
     errors = [
         order
         for order in execution.get("submitted_orders", [])
         if str(order.get("status") or "").lower() == "error"
     ]
+    uncertain = _uncertain_orders(execution) if args.execute else []
     auto_state[f"{phase}_submitted_count"] = len(submitted)
     auto_state[f"{phase}_error_count"] = len(errors)
+    auto_state[f"{phase}_uncertain_count"] = len(uncertain)
     if not submitted:
         auto_state["phase"] = "idle"
-        auto_state["reason"] = execution.get("blocked_reason") or "no_orders_submitted"
-        auto_state[f"{phase}_submit_status"] = "blocked"
+        if uncertain:
+            # The next run reads the broker's order list before ordering again.
+            auto_state["reason"] = f"{phase}_orders_uncertain"
+            auto_state[f"{phase}_submit_status"] = "uncertain"
+        else:
+            auto_state["reason"] = execution.get("blocked_reason") or "no_orders_submitted"
+            auto_state[f"{phase}_submit_status"] = "blocked"
         _write_auto_state(auto_state_path, auto_state)
         _write_report(
             run_dir,
@@ -626,9 +680,10 @@ def _run_new_phase(
 
     if args.execute:
         auto_state["phase"] = f"{phase}_submitted"
-        if errors:
+        if errors or uncertain:
+            # Wait for the submitted orders, then plan again; never continue to the next phase.
             auto_state[f"{phase}_submit_status"] = "partial_submitted"
-            auto_state["reason"] = f"{phase}_orders_partial_submitted"
+            auto_state["reason"] = f"{phase}_orders_uncertain" if uncertain else f"{phase}_orders_partial_submitted"
         else:
             auto_state[f"{phase}_submit_status"] = "submitted"
             auto_state["reason"] = f"{phase}_orders_submitted"
@@ -665,7 +720,7 @@ def main() -> int:
                     clear_pending_switch(profile_reference)
                 elif args.bootstrap_policy == "empty-account":
                     args.bootstrap_policy = str(pending_switch.get("bootstrap_policy") or "always")
-    run_dir = _run_dir(profile_json, args.run_dir)
+    run_dir = _run_dir(profile_json, args.run_dir, execute=bool(args.execute))
     run_dir.mkdir(parents=True, exist_ok=True)
     auto_state_path = _auto_state_path(run_dir)
     auto_state = {} if args.reset_pending else _load_json(auto_state_path)
@@ -680,6 +735,9 @@ def main() -> int:
     )
 
     phase = str(auto_state.get("phase") or "idle")
+    auto_state.pop("interrupted_submission", None)
+    if args.execute and phase in {"sell_submitting", "buy_submitting"}:
+        phase = _recover_interrupted_submission(phase=phase, auto_state=auto_state, auto_state_path=auto_state_path)
     if args.execute and phase == "sell_submitted":
         pending_result = _handle_pending_with_retries(
             phase="sell",
