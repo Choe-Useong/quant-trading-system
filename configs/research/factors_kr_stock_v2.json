@@ -1,0 +1,71 @@
+{
+  "description": "KOSPI common-share four-factor returns (MKT, SMB, HML, UMD): 2x3 size x characteristic sorts, value weighted, monthly; the universe needs a trade (volume > 0) on the signal day; portfolio returns come from the v2 engine with execution availability (orders wait while a stock does not trade). HML uses the latest disclosed total equity over the current market cap (monthly update). Build: py scripts/build_factor_returns_v2.py --config-json configs/research/factors_kr_stock_v2.json",
+  "source_cache_dir": "data/stocks_cache/kr_stock_daily",
+  "out_dir": "data/factors/kr_stock",
+  "return_column": "total_return_price",
+  "weighting": "market_cap",
+  "portfolio_returns": "v2_engine",
+  "execution_volume_column": "candle_acc_trade_volume",
+  "weight_feature": "size_mcap",
+  "universe_feature": "factor_universe",
+  "rebalance": "month_end",
+  "signal_lag_bars": 1,
+  "min_portfolio_stocks": 5,
+  "periods_per_year": 252,
+  "risk_free_rate": {
+    "file": "data/macro/risk_free_rates_wide.csv",
+    "column": "KR_CD91"
+  },
+  "compare_index": {
+    "frame": "index_price",
+    "column": "KOSPI_TR"
+  },
+  "size": {
+    "feature": "size_mcap",
+    "breakpoints": [0.5]
+  },
+  "sorts": {
+    "bm": {
+      "feature": "book_to_market",
+      "breakpoints": [0.3, 0.7],
+      "exclude_at_or_below": 0.0,
+      "min_valid_fraction": 0.5
+    },
+    "mom": {
+      "feature": "mom_12_2",
+      "breakpoints": [0.3, 0.7]
+    }
+  },
+  "factors": [
+    {"name": "SMB", "kind": "small_minus_big", "sort": "bm"},
+    {"name": "HML", "kind": "high_minus_low", "sort": "bm"},
+    {"name": "UMD", "kind": "high_minus_low", "sort": "mom"}
+  ],
+  "feature_spec": [
+    {"source": "market_cap", "steps": [], "column_name": "size_mcap"},
+    {"source": "market_code", "steps": [], "column_name": "market_code_raw"},
+    {"source": "custom:common_share_flag", "steps": [], "column_name": "common_share_raw"},
+    {"source": "price_available", "steps": [], "column_name": "price_available_raw"},
+    {"source": "marcap_available", "steps": [], "column_name": "marcap_available_raw"},
+    {"source": "candle_acc_trade_volume", "steps": [], "column_name": "volume_raw"},
+    {"compare": {"left_feature": "market_code_raw", "operator": "eq", "right_value": 1.0}, "column_name": "is_kospi"},
+    {"compare": {"left_feature": "common_share_raw", "operator": "eq", "right_value": 1.0}, "column_name": "is_common"},
+    {"compare": {"left_feature": "price_available_raw", "operator": "ge", "right_value": 1.0}, "column_name": "has_price"},
+    {"compare": {"left_feature": "marcap_available_raw", "operator": "ge", "right_value": 1.0}, "column_name": "has_mcap"},
+    {"compare": {"left_feature": "volume_raw", "operator": "gt", "right_value": 0.0}, "column_name": "traded"},
+    {"logical": {"operator": "and", "features": ["is_kospi", "is_common", "has_price", "has_mcap", "traded"]}, "column_name": "factor_universe"},
+    {
+      "source": "custom:fundamental_total_equity",
+      "steps": [{"kind": "ratio_to_reference", "params": {"reference": "size_mcap"}}],
+      "column_name": "book_to_market"
+    },
+    {
+      "source": "trade_price",
+      "steps": [
+        {"kind": "simple_return", "params": {"window": 231, "missing_policy": "preserve"}},
+        {"kind": "shift", "params": {"periods": 21}}
+      ],
+      "column_name": "mom_12_2"
+    }
+  ]
+}
