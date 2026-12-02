@@ -262,6 +262,40 @@ py scripts/research/analyze_time_series_features_v2.py --source-cache-dir data/f
 
 분위·추세 분할을 대체했으므로 `--quantiles`, `--regime-feature`, `--regime-threshold`, `--min-event-blocks`, `--round-trip-cost-bps`는 제거했다. 출력에 거래 승률이나 수수료 차감 손익을 표시하지 않는다. 통계적 관계나 예측오차 개선은 수익 전략의 증거와 같지 않으며, 발견한 후보는 기존 v2 백테스트에서 진입·청산과 비용·펀딩·체결을 검증한다. 필수 입력의 누락, 불규칙 시간 간격, 중복 시각은 임의 보간하지 않고 중단한다.
 
+## 팩터 수익률 v2
+
+`scripts/build_factor_returns_v2.py`는 v2 wide cache와 팩터 설정 JSON으로 Fama-French식 팩터의 일별 수익률을 만든다.
+유니버스·규모·정렬 특성은 Feature Spec으로 정의하고, 팩터는 설정 항목으로 정의하므로 팩터를 더해도 코드는 바뀌지 않는다.
+백테스트 결과표의 다팩터 알파는 이 출력 파일을 `vectorbt_spec.factor_regression`으로 지정해 켠다(아래 "다팩터 회귀"). 국내 주식 4팩터(MKT, SMB, HML, UMD) 설정은 `configs/research/factors_kr_stock_v2.json`이다.
+
+```powershell
+py scripts/build_factor_returns_v2.py --config-json configs/research/factors_kr_stock_v2.json   # data/factors/kr_stock
+```
+
+| 키 | 의미 (기본값) |
+|---|---|
+| `source_cache_dir`, `out_dir` | 입력 캐시와 출력 폴더. `--out-dir`로 바꿀 수 있다 |
+| `feature_spec` | v2 Feature Spec 목록. 아래 키가 가리키는 피처를 만든다 |
+| `universe_feature` | 값이 1인 종목만 정렬·시장 포트폴리오에 넣는다 |
+| `size` | `{"feature", "breakpoints"}`. 규모 구간 분위(예: `[0.5]` = 중앙값으로 소형 S·대형 B) |
+| `sorts` | 이름별 `{"feature", "breakpoints", "exclude_at_or_below"(선택), "min_valid_fraction"(선택, 0)}`. 규모와 독립 정렬한다. 유효 값이 유니버스의 `min_valid_fraction` 미만인 달은 그 정렬의 포트폴리오를 만들지 않는다 |
+| `factors` | `{"name", "kind", "sort"}`. `small_minus_big`(소형 평균 − 대형 평균), `high_minus_low`(최상위 구간 평균 − 최하위 구간 평균, 규모 구간 평균), `low_minus_high` |
+| `weighting`, `weight_feature` | `market_cap`(기본, `weight_feature` 비례) 또는 `equal` |
+| `return_column` | 보유 수익률 가격. 국내 주식은 `total_return_price` |
+| `portfolio_returns` | `v2_engine`(기본): 정렬일 목표 비중을 v2 엔진(vectorbt, 비용 0)으로 실행. `execution_volume_column`을 주면 백테스트의 `execution_availability`와 같이 거래 없는 봉의 주문을 미루고 가격이 끝난 보유 종목을 마지막 가격에 판다. `buy_and_hold`: 정렬일 종가에 마지막 가격으로 사서 다음 정렬일까지 보유(거래 가능 여부 무시) |
+| `signal_lag_bars` | `1`. 정렬일 r의 유니버스·규모·특성·비중은 r보다 이 행 수만큼 앞선 값 |
+| `min_portfolio_stocks` | `1`. 팩터에 필요한 포트폴리오 중 하나라도 이보다 적은 달은 그 팩터를 `NaN`으로 둔다 |
+| `risk_free_rate` | 백테스트와 같은 형식. `RF` 열과 `MKT = MARKET − RF`에 쓴다 |
+| `compare_index` | 선택. `{"frame", "column"}` 지수와 시장 포트폴리오의 연수익률·추적오차를 리포트에 남긴다 |
+
+- 정렬일은 매월 마지막 거래일이다(캐시 마지막 행은 보유일이 없어 제외). 팩터 값은 포트폴리오 일별 수익률의 차이다(공개된 Fama-French 일별 팩터와 같은 방식).
+- 출력: `factor_returns_daily.csv`(MKT·팩터·RF, 일별 소수 수익률), `portfolio_returns_daily.csv`(MARKET과 정렬별 포트폴리오, 예: `bm_S1` = 소형·B/M 하위),
+  `portfolio_formation.csv`(정렬일별 종목 수·분위 경계·커버리지), `portfolio_members.parquet`(정렬일별 종목·비중), `factor_report.json`(팩터별 시작일·연평균·변동성·월간 t값, 월간 상관, 시장 포트폴리오 대 지수).
+- 국내 주식 설정: KOSPI 보통주 중 신호일에 거래가 있는 종목, 규모 중앙값 × 특성 30·70% 분위, 시가총액 가중, 수익률은 `total_return_price`, 엔진 실행은 거래량 기준.
+  B/M = 공시된 최신 자본총계(`fundamental_total_equity`, 요약재무 `enpTcptAmt`) ÷ 시가총액을 매월 갱신하고 자본 0 이하는 뺀다. 모멘텀은 `trade_price`의 t−252~t−21 거래일 수익률이다.
+  재무값이 있는 종목이 유니버스의 절반을 넘는 2016-04 정렬부터 SMB·HML이 나온다(재무 원천이 2015 사업연도부터). 금융업은 재무값이 없어 B/M 정렬에서 빠진다.
+  자본총계는 연결 기준이면 비지배지분을 포함한다. 숏 다리는 실제로 운용할 수 없는 이론값이고 비용을 넣지 않는다.
+
 ## Feature Spec
 
 피처는 크게 다섯 방식으로 만든다.
@@ -399,7 +433,7 @@ py scripts/research/analyze_time_series_features_v2.py --source-cache-dir data/f
 | source | 의미 |
 |---|---|
 | `trade_price` | 백테스트/거래 기준 가격 |
-| `total_return_price` | 국내 ETF 캐시(`kr_etf_daily`) 전용. KRX 종가에 분배금을 재투자한 총수익 가격. 백테스트 `price_column`과 피처 원천(`source`, `price_feature`)으로 쓸 수 있고, 주문 가격은 `trade_price`다. 아래 "국내 ETF 캐시와 분배금" 참조 |
+| `total_return_price` | 국내 ETF 캐시(`kr_etf_daily`)와 국내 주식 캐시(`kr_stock_daily`). KRX 종가에 분배금·현금배당을 배당락일 종가로 재투자한 총수익 가격. 백테스트 `price_column`과 피처 원천(`source`, `price_feature`)으로 쓸 수 있고, 주문 가격은 `trade_price`다. 국내 주식은 배당 금액이 배당락일 뒤에 정해지는 경우가 많아 신호에 쓰지 않는다. 아래 "국내 ETF 캐시와 분배금", "국내 주식 캐시와 현금배당" 참조 |
 | `signal_price` | 신호 계산용 가격. 환산가격과 거래가격을 분리할 때 쓴다(해외 ETF 캐시: 원화 환산 `trade_price`, 현지 통화 `signal_price`). 국내 ETF 캐시의 값은 Yahoo 수정종가이며 결함이 있어(DATA-021) `total_return_price`를 쓴다. |
 | `index_price` | 지수 벤치마크 가격 |
 | `opening_price`, `high_price`, `low_price` | OHLC 보조 가격 |
@@ -1373,7 +1407,7 @@ PBO·SPA(`scripts/research/analyze_pbo.py`, `analyze_spa.py`, 워크포워드 �
 
 | 키 | 의미 |
 |---|---|
-| `price_column` | 백테스트 수익률 계산 가격. 국내 ETF 캐시는 분배금이 들어간 `total_return_price`를 쓴다(`trade_price`는 분배금 누락, DATA-020) |
+| `price_column` | 백테스트 수익률 계산 가격. 국내 ETF·국내 주식 캐시는 분배금·현금배당이 들어간 `total_return_price`를 쓴다(`trade_price`는 분배금·배당 누락, DATA-020·DATA-023). 국내 주식의 신호 피처는 `trade_price`로 계산한다 |
 | `fees` | 거래 수수료 |
 | `slippage` | 슬리피지 |
 | `benchmark_market` | 단일 벤치마크 종목 또는 portfolio group benchmark 이름 |
@@ -1390,6 +1424,7 @@ PBO·SPA(`scripts/research/analyze_pbo.py`, `analyze_spa.py`, 워크포워드 �
 | `freqtrade` | 아래 선물 어댑터 설정. `engine="freqtrade"`일 때만 사용한다. |
 | `execution_availability` | 거래정지·상장폐지 체결 처리. 아래 절 참조. `engine="vectorbt"` 전용, 생략하면 꺼짐 |
 | `risk_free_rate` | Sharpe·Sortino·수정샤프·Jensen alpha의 무위험수익률. 아래 절 참조. 생략하면 0 |
+| `factor_regression` | 다팩터 회귀(알파·팩터 노출, 선택적으로 시장 타이밍). 아래 절 참조. 생략하면 꺼짐 |
 
 ### 무위험수익률과 성과 지표 (`risk_free_rate`)
 
@@ -1427,6 +1462,33 @@ py scripts/download_stock_prices.py --fred-series DTB3 --ecos-series 817Y002/D/0
 | `Recent 3M/6M/3Y/5Y …` | 마지막 bar에서 거슬러 올라간 기간의 누적 수익률·벤치마크 수익률·IR·AIR·MDD. 3Y·5Y는 `CAGR [%]`과 `Benchmark CAGR [%]`도 낸다 |
 
 `Recent 3M/6M/3Y/5Y`는 기간을 채워야 값을 낸다. 곡선 시작이 기간 시작보다 곡선의 최대 bar 간격(주말·휴장)을 넘게 늦으면 빈 값이다. 기존 `Recent 1Y/2Y`는 기간이 짧아도 있는 구간으로 계산하는 기존 동작을 유지한다.
+
+### 다팩터 회귀 (`factor_regression`)
+
+```json
+"factor_regression": {
+  "file": "data/factors/kr_stock/factor_returns_daily.csv",
+  "columns": ["MKT", "SMB", "HML", "UMD"],
+  "frequency": "M",
+  "timing": "henriksson_merton"
+}
+```
+
+- 파일은 날짜별 일별 팩터 수익률과 `RF` 열이 있는 CSV다(`scripts/build_factor_returns_v2.py` 출력, 위 "팩터 수익률 v2").
+- 전략 자산곡선의 일별 수익률과 지정한 팩터·`RF`가 모두 있는 날짜만 쓴다. 각 계열을 `frequency` 기간(`M` 월, `W` 금요일 끝 주,
+  `D` 일)으로 복리 합산한 뒤 `(전략 − RF) = α + Σ β·팩터 + ε`를 OLS로 추정한다. 팩터 열은 매일 재조정하는 무비용 포트폴리오 수익률로 보고 그대로 복리 합산한다.
+  `RF`는 백테스트의 `risk_free_rate`가 아니라 팩터 파일의 값을 쓴다(MKT와 같은 금리).
+- t값은 Newey-West 표준오차(Bartlett 가중, 소표본 보정 없음 — statsmodels `cov_type="HAC"` 기본과 같음)로 낸다.
+  `newey_west_lags` 기본값은 ⌊4·(관측수/100)^(2/9)⌋. 관측수가 `min_observations`(기본 M 24, W 52, D 250) 또는 팩터 수 + 2보다 적으면 값을 비우고
+  `Factor Regression Status`를 `insufficient_observations`로 둔다. 파일·열이 없거나 키가 잘못되면 오류로 멈춘다.
+- 결과 열: `Factor Model`, `Factor Regression Frequency/Start/End/Observations`, `Factor Newey-West Lags`, `Factor Alpha [%]`(기간 알파 × 12·52·`periods_per_year`, 산술 연율),
+  `Factor Alpha t`, `Factor Beta <팩터>`, `Factor t <팩터>`, `Factor R2`, `Factor Adj R2`, `Factor Regression Status`. 다른 결과 열은 바뀌지 않는다.
+- `timing`(선택): 위 모델에 `timing_column`(기본 `MKT`, `columns` 중 하나) m으로 만든 항을 하나 더한 두 번째 회귀를 따로 추정한다.
+  `henriksson_merton`은 max(0, m)을 더해 하락장 노출 = β, 상승장 노출 = β + γ로 본다. `treynor_mazuy`는 m²을 더한다.
+  결과는 `Factor Timing Model/Alpha [%]/Alpha t/Gamma/Gamma t/Contribution [%]/R2` 열(Henriksson-Merton은 `Factor Timing Down Beta`, `Factor Timing Up Beta` 추가)에 따로 남기고,
+  기본 모델의 열은 바뀌지 않는다. `Contribution`은 γ × 추가 항의 평균을 알파와 같은 방식으로 연율화한 값이다.
+  월 단위로 현금 비중을 바꾸는 전략은 γ > 0(하락장 노출이 낮음)으로 나타날 수 있고, 모멘텀은 상승장 뒤 시장 노출이 커지는 성질 때문에 γ가 음수로도 나온다.
+- 그리드(`vectorbt_spec`)와 단일 백테스트(`--factor-regression-json`)가 읽는다. walk-forward·TPE는 아직 읽지 않는다.
 
 ### 거래정지·상장폐지 체결 처리 (`execution_availability`)
 
@@ -2889,16 +2951,19 @@ SPA와 워크포워드의 계산 방법은 이 PBO 변경으로 바뀌지 않는
 `kr_stock_daily/index_price`의 열: `KOSPI`(^KS11 종합지수), `KOSDAQ`(^KQ11)은 원천 `index_price.parquet`(yfinance)에서,
 `KOSPI200`은 ETF 원천 `data/kr_etfs/raw/ohlcv_pykrx.parquet`의 069500 `IndexValue`(pykrx, 배당 미포함 가격지수)에서 온다.
 캐시 날짜에 없는 값은 채우지 않고 `NaN`으로 둔다. 출처와 결측 수는 `source_cache_report.json`의 `index_sources`에 남는다.
+배당 포함 총수익지수 `KOSPI_TR`, `KOSPI200_TR`은 아래 "국내 주식 캐시와 현금배당"의 `--total-return-index-columns`로 만든다.
+`total_return_price`로 평가하는 국내 주식 config는 이 열을 벤치마크로 쓴다(`"benchmark_price_column": "index_price"`,
+`"benchmark_market": "KOSPI200_TR"`). 단일 종목 벤치마크(예: `005930`)는 `"benchmark_price_column": "total_return_price"`를 쓴다.
 
 ```
-py scripts/kr_stocks/build_kr_stock_source_cache.py --include-industry --industry-frequency monthly --etf-index-columns KOSPI200=069500
+py scripts/kr_stocks/build_kr_stock_source_cache.py --close-source krx --include-industry --industry-frequency monthly --etf-index-columns KOSPI200=069500 --include-total-return --total-return-index-columns KOSPI_TR=KOSPI:328370:KOSPI,KOSPI200_TR=KOSPI200:278530:KOSPI
 ```
 
 `--etf-index-columns NAME=ETF코드[,…]`로 다른 ETF 지수도 같은 방식으로 붙일 수 있다(`--etf-index-raw`, `--etf-index-value-column`으로 원천 파일·열 변경).
 이미 있는 열 이름이면 오류로 중단한다. 이 스크립트는 캐시의 모든 원천 파일을 다시 쓰므로, 원천이 갱신된 상태에서
 재생성하면 다른 피처도 바뀔 수 있다. 피처를 유지하려면 임시 `--out-dir`에 만든 뒤 기존 캐시와 비교하고 필요한 파일만 반영한다.
 
-`--close-source`는 `trade_price`와 시가총액·거래대금·거래량·시장 구분의 원천을 고른다(기본 `fdr`).
+`--close-source`는 `trade_price`와 시가총액·거래대금·거래량·시장 구분의 원천을 고른다(기본 `krx`).
 
 | 값 | `trade_price` | 시가총액·거래대금·거래량·시장 |
 |---|---|---|
@@ -2910,6 +2975,40 @@ py scripts/kr_stocks/build_kr_stock_source_cache.py --include-industry --industr
 이후 `--update`는 `--krx-price-overlap-days`(기본 10일)를 다시 받고 `marcap_daily` 종가 불일치·누락 거래일이 있으면 아무것도 쓰지 않고 중단한다.
 당일 행은 KST `--krx-final-time`(기본 20:30) 이후에만 저장한다. 수정계수는 `기준가(종가 − 대비) ÷ 전일 종가`이며 거래정지 후 재상장일은 KRX 시초가 경매 기준가를 쓰므로 그날 가격 차이는 수익률에 들어가지 않는다. 현금배당은 수정하지 않는다. 이벤트 목록은 `krx_adjust_events.json`에 남는다.
 `krx`는 상장폐지 종목을 포함하지만, 재무 캐시와 `common_share_flag`는 재무 원천을 수집한 종목에만 값이 있다(DATA-019).
+
+### 국내 주식 캐시와 현금배당 (`total_return_price`)
+
+`build_kr_stock_source_cache.py --include-total-return`(`--close-source krx` 필요)은 `trade_price` 옆에 `total_return_price`를
+만든다. 계산은 국내 ETF와 같다. 각 종목의 첫 종가에서 시작해 종가 행마다 `(종가 + 그 행의 배당금) ÷ 직전 종가`를 곱하므로,
+현금배당을 배당락일 종가로 같은 종목에 재투자한 것과 같고 이후 행이 붙어도 과거 값은 바뀌지 않는다. `trade_price`는 KRX 기준가로
+수정한 종가라서, 배당금은 직전 종가 행의 `수정종가 ÷ 원종가`를 곱해 같은 단위로 바꾼다. 그날 비율은
+`수정종가_t ÷ 수정종가_직전 + 배당금 ÷ 원종가_직전`이며, 배당락일에 분할·병합이 같이 있어도 실제 수익률과 같다.
+
+- 원천: `data/kr_stocks/raw/fundamental_stock_dividends.parquet`(금융위 주식배당정보, `update_kr_stock_fundamentals.py --dividends-only`)와
+  `data/kr_stocks/raw/krx_isin_map.parquet`(KRX 상장·상장폐지 종목 검색 목록의 ISIN→단축코드, `build_kr_stock_raw_cache.py --krx-isin-map-only`).
+  둘 다 없으면 오류로 멈춘다. 배당 원천은 전체를 다시 받는 방식이고, 상장폐지된 종목의 과거 행이 빠지기도 하므로 갱신 전 파일을 백업한다.
+- 대상 행: 현금배당(`02`)과 동시배당(`03`)의 `stckGenrDvdnAmt`(주당 현금배당, 원)가 0보다 큰 행. 금액 0 행은 적용하지 않는다.
+  최근 기준일의 0은 아직 정해지지 않은 배당인 경우가 많으므로, 캐시 끝 120일 이내 0 행 수를 `zero_amount_recent_rows`로 남긴다.
+- 종목 연결: KRX ISIN 목록을 먼저 쓰고, 목록에 없는 보통주(`scrsItmsKcd` 0101)는 ISIN 본체(`KR7` 뒤 6자리)를 쓴다.
+  목록과 겹치는 보통주에서 두 방식은 모두 같았다. 목록에 없는 우선주는 ISIN에서 단축코드를 확정할 수 없어 적용하지 않는다(`code_mapping.unmapped`).
+- 배당락일: 기준일 이전(당일 포함) 마지막 거래일의 바로 전 거래일(T+2 결제). 거래일은 캐시 날짜이고, 캐시 끝 이후는 평일로 계산한다.
+  배당락일에 그 종목 종가가 없으면(거래정지) 다음 종가 행에 적용한다. 배당락일이 캐시 끝 이후면 적용하지 않는다.
+- 가격 확인: 국내 ETF와 같은 규칙으로 판정하되 기초지수 대신 시장 지수(`market_code`에 따라 KOSPI·KOSDAQ)를 쓴다.
+  가격으로 확인되지 않아도 제외하지 않고 `applied_unconfirmed`로 적용한다. 결산배당은 금액이 배당락일 뒤 이사회에서 정해져
+  배당락일 하락이 예상 배당만큼만 나타나는 경우가 많기 때문이다. 확인되지 않았고 직전 종가의 30%를 넘는 배당만 제외한다(`excluded_implausible`).
+  결과는 `source_cache_report.json`의 `dividends`에 남는다.
+- 신호: 국내 주식 config의 피처는 `trade_price`로 계산하고 `total_return_price`는 `price_column`(평가·체결 수익률)에만 쓴다.
+  배당 금액과 일부 기준일은 배당락일 뒤에 공시되고 원천에 공시일이 없어, 신호에 쓰면 미래 정보가 들어간다.
+- 한계: 세전 금액이며 지급일까지 현금으로 남는 대신 배당락일 종가로 재투자한다. 원천에 상장폐지 종목의 배당 이력이 일부만 있다
+  (2026-12-02 확인: 2020년 이후 상장폐지 보통주 중 배당 원천 행이 있는 종목 42.5%, 상장 종목 95.5%). 2014년 이후 전체를 T+2 결제로 본다.
+
+`--total-return-index-columns NAME=가격열:ETF코드:시장`은 `index_price`에 총수익지수 열을 더한다. ETF 원천의 그 ETF `IndexValue`
+(총수익지수를 추종하는 ETF의 기초지수)를 첫 값부터 그대로 쓰고, 그 전 날짜는 첫 값에서 거꾸로 이어 붙인다:
+`TR_직전 = TR_t ÷ (가격열_t ÷ 가격열_직전 + 시장 배당수익률_t)`. 시장 배당수익률은 직전 행 시장 구분이 그 시장인 전 종목의
+`Σ(직전 시가총액 × 배당금 ÷ 원종가_직전) ÷ Σ 직전 시가총액`이다. 가격열이 `NaN`인 날은 비워 둔다. 쓰는 값:
+`KOSPI_TR=KOSPI:328370:KOSPI`(PLUS 코스피TR, 2019-06-25부터 공식값), `KOSPI200_TR=KOSPI200:278530:KOSPI`(KODEX 200TR, 2017-11-21부터).
+KRX 지수 목록(pykrx 검색, 171개)에는 두 총수익지수가 없다. 공식값과 겹치는 구간에서 같은 방식으로 앞으로 이은 값과 공식값의
+연간 차이(연환산 로그, 가격지수 대비)는 `total_return_index.<열>.overlap`에 남는다.
 
 ### 국내 ETF 캐시와 분배금 (`total_return_price`)
 

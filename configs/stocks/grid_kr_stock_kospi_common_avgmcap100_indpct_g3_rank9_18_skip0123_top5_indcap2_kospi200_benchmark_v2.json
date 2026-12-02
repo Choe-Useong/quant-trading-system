@@ -374,12 +374,18 @@
     "universe_name": "{run_name}"
   },
   "vectorbt_spec_template": {
-    "price_column": "trade_price",
+    "price_column": "total_return_price",
+    "factor_regression": {
+      "file": "data/factors/kr_stock/factor_returns_daily.csv",
+      "columns": ["MKT", "SMB", "HML", "UMD"],
+      "frequency": "M",
+      "timing": "henriksson_merton"
+    },
     "benchmark_price_column": "index_price",
     "fees": 0.0015,
     "slippage": 0.001,
     "prune_inactive_price_columns": true,
-    "benchmark_market": "KOSPI200",
+    "benchmark_market": "KOSPI200_TR",
     "benchmark_mode": "single_market",
     "trim_start_mode": "timestamp",
     "trim_start_timestamp": "2016-01-01 00:00:00",

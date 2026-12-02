@@ -57,6 +57,9 @@ INDUSTRY_COLUMNS = [
 KRX_PRICE_FILE = "krx_price_daily.parquet"
 KRX_ADJUSTED_CLOSE_FILE = "close_krx_adj.parquet"
 KRX_ADJUST_EVENTS_FILE = "krx_adjust_events.json"
+# ISIN -> KRX short code for listed and delisted stocks (KRX finder lists). The stock-dividend history
+# is keyed by ISIN; preferred-share short codes cannot be derived from the ISIN reliably.
+KRX_ISIN_MAP_FILE = "krx_isin_map.parquet"
 KRX_PRICE_COLUMNS = [
     "Date",
     "Code",
@@ -207,6 +210,15 @@ def parse_args() -> argparse.Namespace:
         "--krx-final-time",
         default="20:30",
         help="KST time after which today's KRX quotes are stored. Earlier runs stop at the previous day.",
+    )
+    parser.add_argument(
+        "--krx-isin-map-only",
+        action="store_true",
+        help=(
+            f"Only refresh {KRX_ISIN_MAP_FILE} (ISIN -> short code of listed and delisted stocks from the KRX "
+            "finder lists) and exit. build_kr_stock_source_cache.py --include-total-return reads it to map "
+            "dividend ISINs; refresh it together with the stock-dividend history."
+        ),
     )
     return parser.parse_args()
 
@@ -1083,6 +1095,66 @@ def _load_krx_daily_quote_fetcher():
     return fetch
 
 
+def _load_krx_isin_list_fetcher():
+    _load_env()
+    with contextlib.redirect_stdout(io.StringIO()):
+        core = importlib.import_module("pykrx.website.krx.market.core")
+
+    def fetch() -> dict[str, pd.DataFrame]:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return {"listed": core.상장종목검색().fetch("ALL"), "delisted": core.상폐종목검색().fetch("ALL")}
+
+    return fetch
+
+
+def build_krx_isin_map(lists: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """ISIN -> short code from the KRX listed/delisted finder lists (stock ISINs KR7..., 6-character codes).
+
+    A listed row wins over a delisted row of the same ISIN. One ISIN with two short codes is an error.
+    """
+    parts = []
+    for status, frame in lists.items():
+        missing = {"full_code", "short_code", "codeName", "marketCode"}.difference(frame.columns)
+        if missing:
+            raise ValueError(f"KRX {status} list is missing columns: {sorted(missing)}")
+        parts.append(pd.DataFrame({
+            "isin": frame["full_code"].astype(str).str.strip().str.upper(),
+            "code": frame["short_code"].astype(str).str.strip().str.upper(),
+            "name": frame["codeName"].astype(str).str.strip(),
+            "market": frame["marketCode"].astype(str).str.strip(),
+            "listing_status": status,
+        }))
+    out = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(
+        columns=["isin", "code", "name", "market", "listing_status"])
+    out = out[out["isin"].str.fullmatch(r"KR7[0-9A-Z]{9}") & out["code"].str.fullmatch(r"[0-9A-Z]{6}")]
+    codes_per_isin = out.groupby("isin")["code"].nunique()
+    conflicts = codes_per_isin[codes_per_isin > 1]
+    if not conflicts.empty:
+        raise ValueError(f"KRX lists give {len(conflicts)} ISINs more than one short code, e.g. {list(conflicts.index[:5])}")
+    rank = out["listing_status"].map({"listed": 0}).fillna(1)
+    return (out.assign(_rank=rank).sort_values(["isin", "_rank"]).drop_duplicates("isin")
+            .drop(columns="_rank").reset_index(drop=True))
+
+
+def update_krx_isin_map(out_dir: Path, *, fetch_lists=None) -> dict:
+    frame = build_krx_isin_map((fetch_lists or _load_krx_isin_list_fetcher())())
+    if frame.empty:
+        raise RuntimeError("KRX finder lists returned no stock ISINs")
+    frame["fetched_at"] = datetime.now().isoformat(timespec="seconds")
+    path = out_dir / KRX_ISIN_MAP_FILE
+    temp_path = path.with_name(path.name + ".tmp")
+    frame.to_parquet(temp_path, index=False)
+    replace_file(temp_path, path)
+    summary = {
+        "path": str(path),
+        "rows": int(len(frame)),
+        "listing_status": {str(k): int(v) for k, v in frame["listing_status"].value_counts().items()},
+        "fetched_at": str(frame["fetched_at"].iloc[0]),
+    }
+    print("saved:", path, summary)
+    return summary
+
+
 def fetch_krx_price(
     *,
     start: pd.Timestamp | None = None,
@@ -1669,6 +1741,9 @@ def main() -> int:
     close_file = Path(args.close_file) if str(args.close_file or "").strip() else Path()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.krx_isin_map_only:
+        update_krx_isin_map(out_dir)
+        return 0
 
     if args.end:
         end = pd.Timestamp(args.end).normalize()

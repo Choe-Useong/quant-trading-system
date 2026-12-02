@@ -7,10 +7,21 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Same total-return chain and price check as the KR ETF cache (DATA-020).
+from scripts.kr_etfs.build_kr_etf_source_cache import (  # noqa: E402
+    compute_total_return_price,
+    evaluate_distributions,
+    map_distribution_bars,
+)
+
 DEFAULT_RAW_DIR = ROOT / "data" / "kr_stocks" / "raw"
 DEFAULT_OUT_DIR = ROOT / "data" / "stocks_cache" / "kr_stock_daily"
 INDEX_PRICE_FILE = "index_price.parquet"
@@ -33,6 +44,25 @@ MARKET_CODE_MAP = {
     "KOSDAQ": 2.0,
     "KOSDAQ GLOBAL": 3.0,
 }
+
+# Cash dividends for total_return_price (DATA-023).
+DIVIDEND_FILE = "fundamental_stock_dividends.parquet"
+ISIN_MAP_FILE = "krx_isin_map.parquet"
+CASH_DIVIDEND_KINDS = {"02", "03"}  # 현금배당, 동시배당 (the cash part of a cash + stock dividend)
+COMMON_SHARE_CLASS = "0101"
+DIVIDEND_MARKET_CODES = {"KOSPI": (1.0,), "KOSDAQ": (2.0, 3.0)}
+ZERO_AMOUNT_RECENT_DAYS = 120
+DIVIDEND_REPORT_LIMIT = 300
+EX_DATE_RULE = (
+    "ex-date = the trading day before the last trading day on or before the record date (T+2 settlement); "
+    "days after the cache calendar are taken as weekdays"
+)
+STOCK_PRICE_CHECK_RULE = (
+    "share = amount / previous close; excess = stock return - market index return (KOSPI or KOSDAQ by "
+    "market_code); checks as the KR ETF cache. Not confirmed by the price is kept (applied_unconfirmed): "
+    "year-end dividends are decided after the ex-date, so the ex-date drop often reflects only the expected "
+    "amount. Excluded only when not confirmed and share > 30% (excluded_implausible)."
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -77,6 +107,24 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--etf-index-raw", default=str(DEFAULT_ETF_INDEX_RAW))
     parser.add_argument("--etf-index-value-column", default="IndexValue")
+    parser.add_argument(
+        "--include-total-return",
+        action="store_true",
+        help=(
+            f"Write total_return_price (trade_price with cash dividends reinvested on the ex-date close) from "
+            f"{DIVIDEND_FILE} and {ISIN_MAP_FILE}. Needs --close-source krx."
+        ),
+    )
+    parser.add_argument(
+        "--total-return-index-columns",
+        default="",
+        help=(
+            "Optional NAME=PRICE_COLUMN:ETF_SYMBOL:MARKET items added to index_price, for example "
+            "KOSPI200_TR=KOSPI200:278530:KOSPI. Values are the TR index published with the ETF quote; dates "
+            "before its first value are chained back from it with the PRICE_COLUMN return plus the "
+            "cap-weighted dividend yield of MARKET (KOSPI or KOSDAQ) stocks. Needs --include-total-return."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -342,6 +390,251 @@ def _load_etf_index_columns(
     return pd.DataFrame(columns, index=index), sources
 
 
+def load_cash_dividends(path: Path) -> pd.DataFrame:
+    """Cash-dividend rows of the stock-dividend history: isin, share_class, record_date, Amount (KRW per share),
+    snapshot (basDt). Amount 0 rows are kept (often a dividend not decided yet at the snapshot)."""
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} is missing; run scripts/kr_stocks/update_kr_stock_fundamentals.py --dividends-only first"
+        )
+    frame = pd.read_parquet(path)
+    missing = {"basDt", "isinCd", "scrsItmsKcd", "dvdnBasDt", "stckDvdnRcd", "stckGenrDvdnAmt"}.difference(frame.columns)
+    if missing:
+        raise ValueError(f"{path} missing required columns: {sorted(missing)}")
+    text = {column: frame[column].fillna("").astype(str).str.strip() for column in
+            ("basDt", "isinCd", "scrsItmsKcd", "dvdnBasDt", "stckDvdnRcd", "stckGenrDvdnAmt")}
+    cash = text["stckDvdnRcd"].isin(CASH_DIVIDEND_KINDS)
+    out = pd.DataFrame({
+        "isin": text["isinCd"].str.upper(),
+        "share_class": text["scrsItmsKcd"],
+        "record_date": pd.to_datetime(text["dvdnBasDt"], format="%Y%m%d", errors="coerce"),
+        "Amount": pd.to_numeric(text["stckGenrDvdnAmt"], errors="coerce").astype("float64"),
+        "snapshot": text["basDt"],
+    })
+    return out.loc[cash].reset_index(drop=True)
+
+
+def load_isin_map(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} is missing; run scripts/kr_stocks/build_kr_stock_raw_cache.py --krx-isin-map-only first"
+        )
+    frame = pd.read_parquet(path)
+    missing = {"isin", "code"}.difference(frame.columns)
+    if missing:
+        raise ValueError(f"{path} missing required columns: {sorted(missing)}")
+    if frame["isin"].duplicated().any():
+        raise ValueError(f"{path} has duplicate ISINs")
+    return frame
+
+
+def map_dividend_codes(dividends: pd.DataFrame, isin_map: pd.DataFrame) -> pd.DataFrame:
+    """Short code per dividend row: the KRX ISIN list first; for common shares not in it, the ISIN body
+    (KR7 + code + check digits; equal to the KRX code for every common share in the list). Preferred shares
+    not in the list stay unmapped: their code cannot be derived from the ISIN reliably."""
+    lookup = isin_map.drop_duplicates("isin").set_index("isin")["code"].astype(str)
+    listed = dividends["isin"].map(lookup)
+    body = dividends["isin"].str.extract(r"^KR7([0-9A-Z]{6})[0-9A-Z]{3}$", expand=False)
+    direct = body.where(dividends["share_class"].eq(COMMON_SHARE_CLASS))
+    return dividends.assign(
+        code=listed.fillna(direct).map(lambda value: _normalize_code(value) if isinstance(value, str) else None),
+        map_source=np.select([listed.notna(), direct.notna()], ["krx_isin_map", "common_isin"], default="unmapped"),
+    )
+
+
+def ex_dividend_dates(record_dates: pd.Series, calendar: pd.DatetimeIndex) -> pd.Series:
+    """Ex-date for each record date (EX_DATE_RULE); NaT when it would fall before the calendar."""
+    calendar = pd.DatetimeIndex(calendar).normalize().unique().sort_values()
+    out = pd.Series(pd.NaT, index=record_dates.index, dtype="datetime64[ns]")
+    valid = record_dates.notna().to_numpy()
+    if len(calendar) == 0 or not valid.any():
+        return out
+    last = record_dates.max()
+    extended = calendar
+    if last > calendar[-1]:
+        extended = calendar.append(pd.bdate_range(calendar[-1] + pd.Timedelta(days=1), last))
+    position = extended.searchsorted(pd.DatetimeIndex(record_dates[valid]), side="right") - 2
+    found = position >= 0
+    values = np.full(len(position), np.datetime64("NaT"), dtype="datetime64[ns]")
+    values[found] = extended[position[found]].to_numpy()
+    out.loc[valid] = values
+    return out
+
+
+def market_index_frame(
+    index_price: pd.DataFrame | None, market_code: pd.DataFrame,
+) -> pd.DataFrame:
+    """Per stock and row, the KOSPI or KOSDAQ price index (by the last known market_code) for the price check."""
+    out = pd.DataFrame(np.nan, index=market_code.index, columns=market_code.columns)
+    if index_price is None:
+        return out
+    codes = market_code.ffill()
+    for market, values in DIVIDEND_MARKET_CODES.items():
+        if market not in index_price.columns:
+            continue
+        level = index_price[market].reindex(market_code.index).to_numpy()[:, None]
+        out = out.mask(codes.isin(values), np.repeat(level, out.shape[1], axis=1))
+    return out
+
+
+def build_stock_total_return(
+    close: pd.DataFrame,
+    raw_close: pd.DataFrame,
+    dividends: pd.DataFrame,
+    index_value: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object]]:
+    """total_return_price from mapped cash dividends (map_dividend_codes output).
+
+    trade_price is the KRX-adjusted close, so each amount is scaled to the adjusted units of the stock's
+    previous close row (amount x adjusted / raw close there). The day's ratio is then
+    adjusted_t / adjusted_prev + amount / raw_prev, also when a split takes effect on the ex-date.
+    Returns the frame, the applied (Symbol, bar) rows with share = amount / raw previous close, and a report.
+    """
+    rows = dividends.loc[dividends["Amount"].gt(0) & dividends["record_date"].notna()].copy()
+    rows["ex_date"] = ex_dividend_dates(rows["record_date"], close.index)
+    usable = rows["code"].notna() & rows["ex_date"].notna()
+    events = pd.DataFrame({
+        "Date": rows.loc[usable, "ex_date"], "Symbol": rows.loc[usable, "code"],
+        "Amount": rows.loc[usable, "Amount"].astype("float64"),
+    }).reset_index(drop=True)
+    mapped = map_distribution_bars(events, close, close.index)
+    applied_rows = mapped["unapplied"].isna()
+    row_pos = close.index.get_indexer(mapped.loc[applied_rows, "bar"])
+    col_pos = close.columns.get_indexer(mapped.loc[applied_rows, "Symbol"])
+    raw_previous = raw_close.reindex(index=close.index, columns=close.columns).ffill().shift(1)
+    scale = (close.ffill().shift(1) / raw_previous).to_numpy()[row_pos, col_pos]
+    missing_raw = ~(np.isfinite(scale) & (scale > 0))
+    mapped.loc[applied_rows, "Amount"] = mapped.loc[applied_rows, "Amount"].to_numpy() * np.where(missing_raw, np.nan, scale)
+    mapped.loc[mapped.index[applied_rows][missing_raw], "unapplied"] = "missing_raw_close"
+    bars = evaluate_distributions(mapped, close, index_value).rename(columns={"yahoo_dates": "ex_dates"})
+    bars["status"] = bars["status"].replace({"excluded_contradicted": "applied_unconfirmed"})
+    applied = bars.loc[bars["status"].ne("excluded_implausible")]
+    amounts = (
+        applied.pivot_table(index="bar", columns="Symbol", values="amount", aggfunc="sum")
+        .reindex(index=close.index, columns=close.columns).fillna(0.0)
+        if not applied.empty else pd.DataFrame(0.0, index=close.index, columns=close.columns)
+    )
+    total_return = compute_total_return_price(close, amounts)
+
+    unapplied = mapped.loc[mapped["unapplied"].notna()]
+    excluded = bars.loc[bars["status"].eq("excluded_implausible")].sort_values("share", ascending=False)
+    end = close.index.max() if len(close.index) else None
+    zero = dividends["Amount"].eq(0) & dividends["record_date"].notna()
+    recent_zero = zero & (dividends["record_date"] >= end - pd.Timedelta(days=ZERO_AMOUNT_RECENT_DAYS)) if end is not None else zero & False
+    report = {
+        "ex_date_rule": EX_DATE_RULE,
+        "price_check_rule": STOCK_PRICE_CHECK_RULE,
+        "cash_dividend_rows": int(len(dividends)),
+        "positive_amount_rows": int(len(rows)),
+        "zero_amount_rows": int(zero.sum()),
+        "zero_amount_recent_rows": int(recent_zero.sum()),
+        "zero_amount_recent_note": (
+            f"amount 0 with a record date within {ZERO_AMOUNT_RECENT_DAYS} days before the cache end or later: "
+            "often not decided at the snapshot; refresh the dividend history before relying on the last months"
+        ),
+        "code_mapping": {str(k): int(v) for k, v in rows["map_source"].value_counts().items()},
+        "unmapped_examples": rows.loc[rows["map_source"].eq("unmapped"), ["isin", "record_date", "Amount"]]
+        .head(30).astype(str).to_dict("records"),
+        "ex_date_before_calendar_rows": int((rows["code"].notna() & rows["ex_date"].isna()).sum()),
+        "bar_rules": {str(k): int(v) for k, v in mapped["rule"].value_counts().items()},
+        "unapplied": {str(k): int(v) for k, v in unapplied["unapplied"].value_counts().items()},
+        "unapplied_events": [
+            {"symbol": row.Symbol, "ex_date": row.Date.date().isoformat(), "amount": float(row.Amount),
+             "reason": row.unapplied}
+            for row in unapplied.loc[~unapplied["unapplied"].isin({"outside_cache_window"})]
+            .head(DIVIDEND_REPORT_LIMIT).itertuples()
+        ],
+        "bars": int(len(bars)),
+        "applied_bars": int(len(applied)),
+        "status": {str(k): int(v) for k, v in bars["status"].value_counts().items()},
+        "excluded_bars": [
+            {"symbol": row.Symbol, "bar": row.bar.date().isoformat(), "amount_adjusted": float(row.amount),
+             "share_pct": round(float(row.share) * 100, 4), "stock_return_pct": _pct(row.etf_return)}
+            for row in excluded.head(DIVIDEND_REPORT_LIMIT).itertuples()
+        ],
+    }
+    return total_return, applied.loc[:, ["Symbol", "bar", "amount", "share", "status"]], report
+
+
+def _pct(value: object) -> float | None:
+    value = float(value)
+    return None if np.isnan(value) else round(value * 100, 4)
+
+
+def market_dividend_yield(
+    applied: pd.DataFrame, market_cap: pd.DataFrame, market_code: pd.DataFrame, codes: tuple[float, ...],
+) -> pd.Series:
+    """Per row, sum(cap_prev x amount / raw previous close) / sum(cap_prev) over stocks whose previous-row
+    market_code is in codes (all share classes, full market cap)."""
+    share = (
+        applied.pivot_table(index="bar", columns="Symbol", values="share", aggfunc="sum")
+        .reindex(index=market_cap.index, columns=market_cap.columns).fillna(0.0)
+        if not applied.empty else pd.DataFrame(0.0, index=market_cap.index, columns=market_cap.columns)
+    )
+    previous_cap = market_cap.shift(1)
+    weight = previous_cap.where(market_code.shift(1).isin(codes) & previous_cap.gt(0))
+    total = weight.sum(axis=1)
+    return ((weight * share).sum(axis=1) / total.where(total > 0)).fillna(0.0)
+
+
+def extend_total_return_index(
+    official: pd.Series, price: pd.Series, dividend_yield: pd.Series,
+) -> tuple[pd.Series, dict[str, object]]:
+    """Official TR values from their first date; earlier rows chained back from that value:
+    TR_prev = TR_t / (price_t / price_prev + dividend_yield_t). Rows without a price stay NaN.
+
+    The report compares the same chain run forward from the first official value with the official values.
+    """
+    first = official.first_valid_index()
+    if first is None:
+        raise ValueError(f"No official values for {official.name}")
+    filled = price.ffill()
+    ratio = (filled / filled.shift(1) + dividend_yield.reindex(price.index).fillna(0.0)).to_numpy()
+    start = price.index.get_loc(first)
+    out = official.where(official.index >= first).astype("float64")
+    if start > 0:
+        steps = ratio[1:start + 1]
+        out.iloc[:start] = float(official.loc[first]) / np.cumprod(steps[::-1])[::-1]
+    out = out.where(price.notna() | (out.index >= first))
+    info: dict[str, object] = {
+        "official_first_date": first.date().isoformat(),
+        "backfilled_rows": int(out.iloc[:start].notna().sum()),
+        "missing_rows_after_official_start": int(official.loc[first:].isna().sum()),
+    }
+    later = official.loc[first:].dropna()
+    if len(later) > 1:
+        chained = float(official.loc[first]) * pd.Series(ratio, index=price.index).loc[first:].iloc[1:].cumprod()
+        chained = pd.concat([pd.Series([float(official.loc[first])], index=[first]), chained]).reindex(later.index)
+        years = (later.index[-1] - later.index[0]).days / 365.25
+        price_on = filled.reindex(later.index)
+
+        def gap(series: pd.Series) -> float:
+            return float(np.log(series.iloc[-1] / series.iloc[0]) - np.log(price_on.iloc[-1] / price_on.iloc[0])) / years * 100
+
+        tracking = (np.log(chained / chained.shift(1)) - np.log(later / later.shift(1))).dropna()
+        info["overlap"] = {
+            "start": later.index[0].date().isoformat(),
+            "end": later.index[-1].date().isoformat(),
+            "official_minus_price_pct_per_year": round(gap(later), 4),
+            "chained_minus_price_pct_per_year": round(gap(chained), 4),
+            "daily_log_tracking_error_annualized_pct": round(float(tracking.std() * np.sqrt(250) * 100), 4),
+        }
+    return out, info
+
+
+def _parse_total_return_index_columns(raw: str) -> dict[str, tuple[str, str, str]]:
+    mapping: dict[str, tuple[str, str, str]] = {}
+    for item in [part.strip() for part in str(raw or "").split(",") if part.strip()]:
+        name, separator, rest = item.partition("=")
+        parts = [value.strip() for value in rest.split(":")]
+        name = name.strip().upper()
+        if (not separator or not name or name in mapping or len(parts) != 3 or not all(parts)
+                or parts[2].upper() not in DIVIDEND_MARKET_CODES):
+            raise ValueError(f"Invalid --total-return-index-columns item: {item}")
+        mapping[name] = (parts[0].upper(), _normalize_code(parts[1]), parts[2].upper())
+    return mapping
+
+
 def _write_report(
     out_dir: Path,
     *,
@@ -352,6 +645,7 @@ def _write_report(
     industry_labels: pd.DataFrame | None,
     index_sources: dict[str, dict] | None = None,
     close_source: str = "fdr",
+    extra: dict[str, object] | None = None,
 ) -> None:
     report = {
         "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -383,6 +677,7 @@ def _write_report(
             for name, frame in frames.items()
         },
     }
+    report.update(extra or {})
     (out_dir / "source_cache_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -401,12 +696,19 @@ def main() -> int:
     if not marcap_path.exists():
         raise FileNotFoundError(marcap_path)
 
+    total_return_index_columns = _parse_total_return_index_columns(args.total_return_index_columns)
+    if total_return_index_columns and not args.include_total_return:
+        raise SystemExit("--total-return-index-columns needs --include-total-return")
+    if args.include_total_return and args.close_source != "krx":
+        raise SystemExit("--include-total-return needs --close-source krx (raw closes come from krx_price_daily)")
+
     close = _load_close(close_path, args.start, args.end)
     if close.empty or close.shape[1] == 0:
         raise SystemExit(f"No {close_file} data available after date filtering")
 
     if args.close_source == "krx":
-        marcap = _load_krx_marcap(raw_dir, args.start, args.end, list(MARCAP_VALUE_COLUMNS.values()))
+        krx_columns = list(MARCAP_VALUE_COLUMNS.values()) + (["Close"] if args.include_total_return else [])
+        marcap = _load_krx_marcap(raw_dir, args.start, args.end, krx_columns)
     else:
         marcap = _load_marcap(marcap_path, args.start, args.end, list(MARCAP_VALUE_COLUMNS.values()))
     allowed_markets = _parse_markets(args.markets)
@@ -458,6 +760,45 @@ def main() -> int:
         combined = extra if existing is None else pd.concat([existing, extra], axis=1)
         frames["index_price"] = combined.reindex(columns=sorted(combined.columns))
 
+    report_extra: dict[str, object] = {}
+    if args.include_total_return:
+        dividends = map_dividend_codes(load_cash_dividends(raw_dir / DIVIDEND_FILE), load_isin_map(raw_dir / ISIN_MAP_FILE))
+        raw_close = _pivot_marcap(marcap, value_column="Close", index=close.index, columns=close.columns)
+        frames["total_return_price"], applied, dividend_report = build_stock_total_return(
+            close, raw_close, dividends, market_index_frame(frames.get("index_price"), frames["market_code"]))
+        isin_map_fetched = pd.read_parquet(raw_dir / ISIN_MAP_FILE, columns=["fetched_at"])["fetched_at"]
+        report_extra["dividends"] = {
+            "source": str(raw_dir / DIVIDEND_FILE),
+            "snapshot_dates": sorted(dividends["snapshot"].unique().tolist()),
+            "isin_map": str(raw_dir / ISIN_MAP_FILE),
+            "isin_map_fetched_at": str(isin_map_fetched.max()) if len(isin_map_fetched) else None,
+            **dividend_report,
+        }
+        if total_return_index_columns:
+            index_price = frames.get("index_price")
+            if index_price is None:
+                raise ValueError("--total-return-index-columns needs index_price (raw index_price.parquet or --etf-index-columns)")
+            index_price = index_price.copy()
+            infos = {}
+            for name, (price_column, symbol, market) in total_return_index_columns.items():
+                if name in index_price.columns or price_column not in index_price.columns:
+                    raise ValueError(f"index_price must have {price_column} and must not have {name}")
+                official, sources = _load_etf_index_columns(
+                    _resolve(args.etf_index_raw), {name: symbol}, args.etf_index_value_column, close.index)
+                dividend_yield = market_dividend_yield(
+                    applied, frames["market_cap"], frames["market_code"], DIVIDEND_MARKET_CODES[market])
+                index_price[name], info = extend_total_return_index(official[name], index_price[price_column], dividend_yield)
+                infos[name] = {
+                    **{key: value for key, value in sources[name].items() if key in {"source", "symbol", "value_column"}},
+                    "kind": "total return index published with the ETF quote; earlier dates chained back from it",
+                    "price_column": price_column,
+                    "backfill_dividend_market": market,
+                    "backfill_rule": "TR_prev = TR_t / (price_t / price_prev + cap-weighted market dividend yield_t)",
+                    **info,
+                }
+            frames["index_price"] = index_price.reindex(columns=sorted(index_price.columns))
+            report_extra["total_return_index"] = infos
+
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, frame in frames.items():
         frame.to_parquet(out_dir / f"{name}.parquet")
@@ -484,6 +825,7 @@ def main() -> int:
         industry_labels=industry_labels,
         index_sources=index_sources,
         close_source=args.close_source,
+        extra=report_extra,
     )
 
     print(f"Wrote Korean stock source cache to {out_dir}")
@@ -500,6 +842,9 @@ def main() -> int:
         )
     if "index_price" in frames:
         print("Wrote: index_price")
+    if "total_return_price" in frames:
+        status = report_extra["dividends"]["status"]
+        print(f"Wrote: total_return_price (dividend bars by status: {status})")
     return 0
 
 

@@ -1072,6 +1072,156 @@ def compute_benchmark_regression_stats(
     )
 
 
+FACTOR_REGRESSION_KEYS = {"file", "columns", "frequency", "newey_west_lags", "min_observations", "timing", "timing_column"}
+FACTOR_TIMING_MODELS = {"henriksson_merton", "treynor_mazuy"}
+FACTOR_REGRESSION_PERIODS = {"M": 12, "W": 52, "D": None}  # D: the backtest's periods per year
+FACTOR_REGRESSION_MIN_OBSERVATIONS = {"M": 24, "W": 52, "D": 250}
+_FACTOR_FILE_CACHE: dict[tuple[str, int], pd.DataFrame] = {}
+
+
+def _read_factor_returns_file(path: Path) -> pd.DataFrame:
+    key = (str(path), path.stat().st_mtime_ns)
+    if key not in _FACTOR_FILE_CACHE:
+        frame = pd.read_csv(path, index_col=0, parse_dates=True, encoding="utf-8-sig")
+        frame.index = pd.DatetimeIndex(frame.index)
+        if frame.index.has_duplicates or not frame.index.is_monotonic_increasing:
+            raise ValueError(f"factor_regression file needs unique increasing dates: {path}")
+        _FACTOR_FILE_CACHE.clear()
+        _FACTOR_FILE_CACHE[key] = frame.apply(pd.to_numeric, errors="coerce")
+    return _FACTOR_FILE_CACHE[key]
+
+
+def newey_west_ols(y: np.ndarray, x: np.ndarray, lags: int) -> dict[str, np.ndarray | float]:
+    """OLS with Newey-West (Bartlett kernel) standard errors without a small-sample factor, as in
+    statsmodels cov_type='HAC' by default. x includes the constant column."""
+    n, k = x.shape
+    beta, *_ = np.linalg.lstsq(x, y, rcond=None)
+    residual = y - x @ beta
+    bread = np.linalg.pinv(x.T @ x)
+    scores = x * residual[:, None]
+    meat = scores.T @ scores
+    for lag in range(1, min(int(lags), n - 1) + 1):
+        weight = 1.0 - lag / (lags + 1.0)
+        gamma = scores[lag:].T @ scores[:-lag]
+        meat += weight * (gamma + gamma.T)
+    covariance = bread @ meat @ bread
+    standard_error = np.sqrt(np.clip(np.diag(covariance), 0.0, None))
+    total = float(((y - y.mean()) ** 2).sum())
+    r2 = 1.0 - float((residual ** 2).sum()) / total if total > 0 else float("nan")
+    return {
+        "beta": beta,
+        "t": np.divide(beta, standard_error, out=np.full(k, np.nan), where=standard_error > 0),
+        "r2": r2,
+        "adj_r2": 1.0 - (1.0 - r2) * (n - 1) / (n - k) if n > k else float("nan"),
+    }
+
+
+def compute_factor_regression_stats(
+    equity_curve: pd.Series,
+    spec: object,
+    periods_per_year: int,
+) -> pd.Series:
+    """Multi-factor alpha and loadings from vectorbt_spec.factor_regression (empty Series when None).
+
+    spec = {"file": csv, "columns": [...], "frequency": "M" (default) | "W" | "D",
+    "newey_west_lags": int (default floor(4 (T/100)^(2/9))), "min_observations": int,
+    "timing": "henriksson_merton" | "treynor_mazuy", "timing_column": "MKT"}. The file holds
+    daily factor returns and an RF column (scripts/build_factor_returns_v2.py). On the dates where the
+    strategy and every column have values, (strategy - RF) is regressed on the factors after compounding
+    each series to the period; factor columns are compounded as daily-rebalanced zero-cost returns.
+    Alpha is annualized arithmetically (x 12, 52 or periods_per_year) in percent.
+
+    timing fits a second model with one more regressor built from the timing column m:
+    max(0, m) (Henriksson-Merton: up-market loading = beta + gamma, down-market loading = beta) or m^2
+    (Treynor-Mazuy). Its results are separate "Factor Timing ..." columns; the plain model's columns stay
+    the same. Timing contribution = gamma x mean(regressor), annualized like alpha.
+    """
+    if spec is None:
+        return pd.Series(dtype=object)
+    if not isinstance(spec, dict) or not {"file", "columns"} <= set(spec) or set(spec) - FACTOR_REGRESSION_KEYS:
+        raise ValueError(f"factor_regression needs file and columns and accepts only {sorted(FACTOR_REGRESSION_KEYS)}")
+    columns = [str(column) for column in spec["columns"]]
+    frequency = str(spec.get("frequency", "M")).upper()
+    if not columns or len(set(columns)) != len(columns) or "RF" in columns:
+        raise ValueError("factor_regression columns must be distinct factor names other than RF")
+    if frequency not in FACTOR_REGRESSION_PERIODS:
+        raise ValueError(f"factor_regression frequency must be one of {sorted(FACTOR_REGRESSION_PERIODS)}")
+    timing = spec.get("timing")
+    timing_column = str(spec.get("timing_column", "MKT"))
+    if timing is not None and (timing not in FACTOR_TIMING_MODELS or timing_column not in columns):
+        raise ValueError(f"factor_regression timing must be one of {sorted(FACTOR_TIMING_MODELS)} with a "
+                         f"timing_column among the columns (got {timing!r}, {timing_column!r})")
+    if timing is None and "timing_column" in spec:
+        raise ValueError("factor_regression timing_column needs timing")
+    path = Path(str(spec["file"]))
+    path = path if path.is_absolute() else ROOT_DIR / path
+    factors = _read_factor_returns_file(path)
+    missing = [column for column in [*columns, "RF"] if column not in factors.columns]
+    if missing:
+        raise ValueError(f"factor_regression file {path} lacks columns {missing}")
+    strategy = equity_curve.pct_change().iloc[1:].rename("__strategy__")
+    if isinstance(strategy.index, pd.DatetimeIndex) and strategy.index.tz is not None:
+        strategy.index = strategy.index.tz_convert("UTC").tz_localize(None)
+    daily = pd.concat([strategy, factors[[*columns, "RF"]]], axis=1, join="inner").dropna()
+    if frequency == "D":
+        periodic = daily
+    else:
+        periods = daily.index.to_period("M" if frequency == "M" else "W-FRI")
+        periodic = (1.0 + daily).groupby(periods).prod() - 1.0
+    count = len(periodic)
+    lags = spec.get("newey_west_lags")
+    lags = int(math.floor(4.0 * (count / 100.0) ** (2.0 / 9.0))) if lags is None else int(lags)
+    minimum = int(spec.get("min_observations", FACTOR_REGRESSION_MIN_OBSERVATIONS[frequency]))
+    stats: dict[str, object] = {
+        "Factor Model": "+".join(columns),
+        "Factor Regression Frequency": frequency,
+        "Factor Regression Start": daily.index[0].date().isoformat() if len(daily) else None,
+        "Factor Regression End": daily.index[-1].date().isoformat() if len(daily) else None,
+        "Factor Regression Observations": count,
+        "Factor Newey-West Lags": lags,
+    }
+    names = ["Factor Alpha [%]", "Factor Alpha t", *[f"Factor Beta {c}" for c in columns],
+             *[f"Factor t {c}" for c in columns], "Factor R2", "Factor Adj R2"]
+    if timing is not None:
+        stats["Factor Timing Model"] = timing
+        names += ["Factor Timing Alpha [%]", "Factor Timing Alpha t", "Factor Timing Gamma", "Factor Timing Gamma t",
+                  "Factor Timing Contribution [%]", "Factor Timing R2"]
+        if timing == "henriksson_merton":
+            names += ["Factor Timing Down Beta", "Factor Timing Up Beta"]
+    if count < max(minimum, len(columns) + 2 + (timing is not None)):
+        stats.update({name: float("nan") for name in names})
+        stats["Factor Regression Status"] = "insufficient_observations"
+        return pd.Series(stats, dtype=object)
+    y = (periodic["__strategy__"] - periodic["RF"]).to_numpy(dtype=float)
+    x = np.column_stack([np.ones(count), periodic[columns].to_numpy(dtype=float)])
+    fit = newey_west_ols(y, x, lags)
+    scale = FACTOR_REGRESSION_PERIODS[frequency] or periods_per_year
+    stats["Factor Alpha [%]"] = float(fit["beta"][0]) * scale * 100.0
+    stats["Factor Alpha t"] = float(fit["t"][0])
+    for position, column in enumerate(columns, start=1):
+        stats[f"Factor Beta {column}"] = float(fit["beta"][position])
+        stats[f"Factor t {column}"] = float(fit["t"][position])
+    stats["Factor R2"] = fit["r2"]
+    stats["Factor Adj R2"] = fit["adj_r2"]
+    if timing is not None:
+        market = periodic[timing_column].to_numpy(dtype=float)
+        term = np.maximum(market, 0.0) if timing == "henriksson_merton" else market ** 2
+        timed = newey_west_ols(y, np.column_stack([x, term]), lags)
+        gamma = float(timed["beta"][-1])
+        stats["Factor Timing Alpha [%]"] = float(timed["beta"][0]) * scale * 100.0
+        stats["Factor Timing Alpha t"] = float(timed["t"][0])
+        stats["Factor Timing Gamma"] = gamma
+        stats["Factor Timing Gamma t"] = float(timed["t"][-1])
+        stats["Factor Timing Contribution [%]"] = gamma * float(term.mean()) * scale * 100.0
+        stats["Factor Timing R2"] = timed["r2"]
+        if timing == "henriksson_merton":
+            down = float(timed["beta"][1 + columns.index(timing_column)])
+            stats["Factor Timing Down Beta"] = down
+            stats["Factor Timing Up Beta"] = down + gamma
+    stats["Factor Regression Status"] = "ok"
+    return pd.Series(stats, dtype=object)
+
+
 def compute_excess_curves(
     equity_curve: pd.Series,
     benchmark_curve: pd.Series,

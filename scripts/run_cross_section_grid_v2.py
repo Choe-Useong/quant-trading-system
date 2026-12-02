@@ -64,6 +64,7 @@ from scripts.run_vectorbt import (
     compute_benchmark_regression_stats,
     compute_drawdown_recovery_stats,
     compute_excess_curves,
+    compute_factor_regression_stats,
     compute_information_ratio,
     compute_recent_1y_stats,
     compute_recent_2y_stats,
@@ -1801,6 +1802,8 @@ def _run_v2_backtest(
         annualization_factor=periods_per_year,
         risk_free=risk_free_returns,
     )
+    factor_stats = compute_factor_regression_stats(
+        equity_curve, vectorbt_payload.get("factor_regression"), periods_per_year)
     excess_returns, excess_equity_curve = compute_excess_curves(
         comparison_equity_curve,
         aligned_benchmark_curve,
@@ -1853,6 +1856,7 @@ def _run_v2_backtest(
             benchmark_stats,
             ir_stats,
             regression_stats,
+            factor_stats,
             recent_1y_stats,
             recent_2y_stats,
             recent_extra_stats,

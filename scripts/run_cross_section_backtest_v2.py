@@ -30,6 +30,7 @@ from scripts.run_vectorbt import (
     compute_benchmark_regression_stats,
     compute_drawdown_recovery_stats,
     compute_excess_curves,
+    compute_factor_regression_stats,
     compute_information_ratio,
     compute_recent_1y_stats,
     compute_recent_2y_stats,
@@ -98,6 +99,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--benchmark-fixed-weights-json",
         default="",
         help="Optional JSON object of fixed weights for portfolio_group_rebalance benchmark",
+    )
+    parser.add_argument(
+        "--factor-regression-json",
+        default="",
+        help=(
+            'Optional multi-factor regression of the strategy, e.g. {"file": "data/factors/kr_stock/factor_returns_daily.csv", '
+            '"columns": ["MKT", "SMB", "HML", "UMD"], "frequency": "M"}. Omitted means no factor columns.'
+        ),
     )
     parser.add_argument(
         "--risk-free-rate-json",
@@ -397,6 +406,11 @@ def main() -> None:
         annualization_factor=periods_per_year,
         risk_free=risk_free_returns,
     )
+    factor_stats = compute_factor_regression_stats(
+        equity_curve,
+        json.loads(args.factor_regression_json) if args.factor_regression_json else None,
+        periods_per_year,
+    )
     excess_returns, excess_equity_curve = compute_excess_curves(
         comparison_equity_curve,
         aligned_benchmark_curve,
@@ -448,6 +462,7 @@ def main() -> None:
             benchmark_stats,
             ir_stats,
             regression_stats,
+            factor_stats,
             recent_1y_stats,
             recent_2y_stats,
             recent_extra_stats,
