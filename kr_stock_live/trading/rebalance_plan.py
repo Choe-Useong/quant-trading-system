@@ -424,6 +424,7 @@ def build_rebalance_plan(
         equity=float(equity_krw),
         enabled=cash_topup_enabled,
         min_cash_pct=cash_topup_min_cash_pct,
+        target_weight_total=sum(target_weight_by_symbol.values()),
     )
     topup_plan_allowed = bool(cash_topup["needed"])
     topup_buy_allowed = bool(cash_topup["buy_allowed"])
@@ -568,6 +569,8 @@ def build_rebalance_plan(
         "cash_topup_enabled": cash_topup_enabled,
         "cash_topup_min_cash_pct": cash_topup_min_cash_pct,
         "cash_topup_cash_pct": cash_topup["cash_pct"],
+        "cash_topup_target_cash_pct": cash_topup["target_cash_pct"],
+        "cash_topup_excess_cash_pct": cash_topup["excess_cash_pct"],
         "cash_topup_needed": cash_topup["needed"],
         "cash_topup_buy_allowed": cash_topup["buy_allowed"],
         "rebalance_allowed": effective_rebalance_allowed,

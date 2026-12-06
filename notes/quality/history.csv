@@ -1,0 +1,3 @@
+date,label,commit,py_files,sloc_source,sloc_tests,functions,cc_over_30,cc_over_50,functions_over_200_lines,low_mi_files,duplicate_blocks,duplicate_lines,blind_except,bare_except,unused_imports,undefined_names,unused_definitions,legacy_files,legacy_importers,coverage_line_pct,coverage_branch_pct,tests_run,tests_failed,commits,ai_coauthored_commits,fix_commit_pct_30d,core_commits_with_tests_pct_30d,rework_14d_pct,issues_total,issues_resolved,issues_fixed_unverified,issues_open
+2026-12-03,private,03a0381,211,58305,17773,2260,47,20,25,28,100,2418,46,0,32,7,15,16,3,52.7,45.9,894,0,656,461,12.7,97.3,6.1,31,24,4,3
+2026-12-03,public,3ce92a5,132,40994,3458,1578,26,12,20,22,72,1851,34,0,22,7,19,0,0,,,,,90,27,5.5,75.0,3.3,,,,

@@ -626,9 +626,17 @@ py scripts/build_factor_returns_v2.py --config-json configs/research/factors_kr_
     모두 진입하는 것과 같음). `"ewm"`은 첫 목표에서 시작해 일정마다 새 목표 쪽으로 `1/N`씩 옮긴다.
   - 일정 행의 목표 칸이 `NaN`이면 그 종목의 직전 일정 목표를 쓴다. 거래 가능 마스크 밖 칸은 평균 뒤 기존처럼
     모든 행에서 0이다.
-  - `rebalance_frequency`는 생략하거나 `frequency`와 같아야 한다. `weighting`은 `long_short_equal`·`equal`·
-    `fixed`만 지원하고, `change_only`(주기·`output_mode`), `hedge`, `portfolio_vol_target`, `defensive_sleeve`,
+  - `rebalance_frequency`는 생략하거나 `frequency`와 같아야 한다(원래 리밸런싱 주기 대신 이 일정에서 목표를 만든다).
+    `weighting`은 `long_short_equal`·`equal`·`fixed`·`rank_fixed`를 지원한다. `hedge`, `rebalance_frequency: "change_only"`,
     `gross_exposure_update_frequency`, `universe.holding`과 함께 쓰면 거부한다. 실행 이름에 `_tavg{method}{N}`이 붙는다.
+  - 일정 행의 목표에는 순위 가중(`rank_fixed`)·`position_score_feature`·`gross_exposure_feature`·`defensive_sleeve`가
+    평소처럼 들어간 뒤 평균된다(방어 자산 칸도 함께 평균).
+  - `portfolio_vol_target`은 평균이 끝난 목표에 적용한다. 배수는 일정 행에서만 그 행의 평균 목표와 그 행 이전
+    `window`개 수익률의 공분산으로 다시 계산하고, 사이 행은 `NaN`(보유 유지)이다. 매 행 배수를 다시 계산하는
+    일반 `portfolio_vol_target`과 달리 일정 사이에는 배수 변화로 인한 주문이 생기지 않는다.
+  - `output_mode: "change_only"`는 평균·변동성 목표를 적용한 뒤, 직전 일정과 목표가 같은 일정 행을 `NaN`으로 바꾼다
+    (`change_only_scope` 규칙은 기존과 같다). 마지막 `NaN`이 아닌 행을 신호 변화로 보는 라이브 `signal-change-only`
+    매매에서 같은 목표로 반복 재조정 주문이 나가지 않게 한다.
   - 같은 전략을 `7d`~`7d+6` 일곱 sleeve(자본 각 1/7)로 나눈 결합과 `mean`, `periods` 7, `frequency` `1d` 한 개는
     요청이 있는 칸의 목표가 같다. 차이는 그날 리밸런싱하는 요일 sleeve가 아직 목표로 삼은 적 없는 종목을 sleeve 결합이
     `NaN`(보유 유지)으로 두는 반면, 평균은 매 일정마다 모든 종목에 평균 목표를 낸다는 점이다. `strategy_sleeves`의
@@ -917,7 +925,8 @@ Weight는 선택된 후보를 실제 목표 비중으로 바꾼다.
   선정 종목은 결측이므로 오류다. 양수 lag에는 해당 방향 배수 피처가 필요하다.
 - 배수는 상대 크기만 의미가 있다. 상한·하한은 피처 쪽 `clip`·`target_vol_weight`로 만든다.
 - `target_average`에서는 일정마다 가중이 반영된 목표를 만든 뒤 평균한다. `change_only` 출력
-  (`rebalance_frequency: "change_only"` 또는 `output_mode: "change_only"`)과는 함께 쓸 수 없다.
+  (`rebalance_frequency: "change_only"` 또는 `output_mode: "change_only"`)과는 함께 쓸 수 없다(배수가 계속 바뀌면
+  `change_only`가 매 일정 재조정이 되므로 이 거부는 그대로 둔다).
 - 지정하지 않으면 기존 결과와 식별 이름을 유지한다.
 
 ```json
@@ -3042,6 +3051,22 @@ KRX 지수 목록(pykrx 검색, 171개)에는 두 총수익지수가 없다. 공
 - `augment_source_cache_with_synthetic_fx.py`는 원본 캐시에 `total_return_price`가 있으면 합성 종목을 붙여 함께 복사한다
   (합성 종목은 분배금이 없어 `trade_price`와 같다).
 
+### 국내 ETF 분류 (`category_id`)
+
+`build_kr_etf_source_cache.py --include-category`(기본 꺼짐)는 `--master-file`(기본 `data/kr_etfs/raw/etf_master.parquet`)의
+`Category` 숫자를 `trade_price`와 같은 날짜·종목의 `category_id.parquet`(float64)으로 쓴다. master에 없거나 `Category`가 빈 종목은 `NaN`이다.
+master에 `Category` 열이 없으면 오류로 멈춘다. 값은 1 국내 시장지수, 2 국내 업종·테마, 3 국내 파생, 4 해외 주식, 5 원자재, 6 채권, 7 기타다.
+피처에서는 `"source": "custom:category_id"`로 읽고 `group_rank`의 `group_feature` 등에 쓴다. 가격과 같은 빌드에서 만들어지므로
+사용자 정의 원천의 달력 검사(DATA-009)를 통과한다. 종목별 수·라벨·기준은 `source_cache_report.json`의 `category`에 남는다.
+
+```
+py scripts/kr_etfs/build_kr_etf_source_cache.py --include-category
+```
+
+- 한계: master는 현재 시점 목록 하나라서 시점별 분류가 아니다. 모든 행에 현재 분류가 들어가며, 분류가 바뀐 ETF는 과거에도 현재 분류로 묶인다.
+  2026-12-02 캐시 기준 1,107개 종목 모두 master에 분류가 있다.
+- `augment_source_cache_with_synthetic_fx.py`는 이 파일을 그대로 복사하며 합성 종목 열을 붙이지 않는다(합성 종목은 `NaN`).
+
 ## Grid 작성 규칙
 
 `grid`에는 단순값만 넣는 것이 안전하다.
@@ -3401,6 +3426,28 @@ BTC 헤지를 더한 후속 대상은 586종목이었다. 48개 후보가 하나
 - 연구 config의 `source_cache_dir`와 live profile의 `source_cache_dir`가 일치하는지 확인한다.
 - live에서 필요한 원천 column이 cache에 있는지 확인한다.
 - `change_only` 전략은 수동매매 후에도 다음 실행에서 현재 보유와 목표 비중을 다시 비교하는지 preview로 확인한다.
+
+### 주식 라이브의 현금 보충과 참조 종목 캐시
+
+`trading.cash_topup_enabled`(기본 false)와 `trading.cash_topup_min_cash_pct`(기본 0)는 국내·해외 주식 라이브에서
+이미 실행한 신호 변화 이후 남은 현금으로 목표 비중까지 매수만 하는 보충 매매를 켠다. 보충 판정은 현금 비율에서
+목표 현금 비율 `max(1 − 목표 비중 합, 0)`을 뺀 초과 현금이 `cash_topup_min_cash_pct` 이상일 때다(경계 포함).
+목표 비중 합이 1이면 현금 비율만 보는 이전 판정과 같다. 변동성 목표·노출 축소처럼 목표 합이 1보다 작은
+전략은 의도한 현금을 보충 대상으로 보지 않는다(2026-12-04 변경 전에는 이 현금도 보충 매수했다).
+계획 파일에 `cash_topup_target_cash_pct`, `cash_topup_excess_cash_pct`를 함께 기록한다.
+
+해외 주식 라이브 profile의 `data.reference_tickers`는 전략 순위에 넣지 않을 참조 종목 가격을 별도 캐시 파일로 만든다.
+
+```json
+"data": {"reference_tickers": {"tip_price": ["TIP"]}}
+```
+
+`us_stock_live/data/update_cache.py`가 같은 기간·가격 필드·환율 설정으로 signal 가격(USD)을 받아
+`source_cache_dir/tip_price.parquet`(열 `TIP-KRW`)에 쓰고, `signal_price.parquet`의 마지막 날짜 이후 행과
+미완성으로 지운 날짜를 같이 지운다. 피처에서는 `market:TIP-KRW:custom:tip_price`로 참조한다. 이름은
+Python 식별자여야 하며 `signal_price`, `trade_price`, `market_warning`, `market_meta`는 쓸 수 없다.
+참조 종목을 `tickers`에 넣고 `signal_price`로 참조하면 피처 계산 종목(허용 종목 ∪ 참조 종목)에 들어가 일별 순위가 바뀐다.
+옵션이 없으면 기존 명령만 실행한다.
 
 ## 작성 체크리스트
 

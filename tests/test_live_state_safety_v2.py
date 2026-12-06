@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import contextlib
+import os
+
+# Tests must never reach the real Telegram bot: an empty NOTIFY_PROVIDER wins over .env
+# (load_dotenv does not override set variables), so send_notification returns provider_disabled.
+os.environ["NOTIFY_PROVIDER"] = ""
 import http.client
 import io
 import json

@@ -144,17 +144,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _render_feature_payload(config: dict[str, Any], context: dict[str, Any]) -> list[dict[str, Any]]:
-    payload: list[dict[str, Any]] = []
-    if config.get("shared_feature_spec_template") is not None:
-        rendered_shared = _render_value(config["shared_feature_spec_template"], context)
-        payload.extend(rendered_shared or [])
-    if config.get("feature_spec_template") is not None:
-        rendered_features = _render_value(config["feature_spec_template"], context)
-        payload.extend(rendered_features or [])
-    return payload
-
-
 def _safe_float(value: Any) -> float:
     if value in ("", None):
         return float("nan")

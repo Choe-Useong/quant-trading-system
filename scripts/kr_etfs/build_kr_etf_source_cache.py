@@ -38,6 +38,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     parser.add_argument("--start", default="")
     parser.add_argument("--end", default="")
+    parser.add_argument(
+        "--include-category",
+        action="store_true",
+        help="Add a category_id frame from the master's current Category number (same on every row).",
+    )
     return parser.parse_args()
 
 
@@ -352,6 +357,37 @@ def _build_market_meta(master: pd.DataFrame, columns: list[str]) -> pd.DataFrame
     return pd.DataFrame(rows)
 
 
+def build_category_frame(
+    master: pd.DataFrame,
+    like: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """category_id on the index and columns of `like`: each ETF's Category number from the master on
+    every row, NaN for ETFs without one. The master is a single current snapshot, so this is not
+    point-in-time: an ETF that changed category carries today's category over its whole history.
+    """
+    if "Category" not in master.columns:
+        raise ValueError("--include-category needs a Category column in the ETF master file")
+    keyed = master.set_index("Symbol")
+    numeric = pd.to_numeric(keyed["Category"], errors="coerce").astype("float64")
+    category = numeric.reindex(like.columns)
+    frame = pd.DataFrame(
+        np.tile(category.to_numpy(dtype="float64"), (len(like.index), 1)),
+        index=like.index,
+        columns=like.columns,
+    )
+    labels: dict[str, str] = {}
+    if "CategoryName" in keyed.columns:
+        names = keyed["CategoryName"].astype(str).groupby(numeric).first()
+        labels = {str(int(key)): value for key, value in names.items()}
+    report = {
+        "basis": "current master Category on every row (not point-in-time)",
+        "markets": {str(int(key)): int(value) for key, value in category.value_counts().sort_index().items()},
+        "markets_without_category": int(category.isna().sum()),
+        "labels": labels,
+    }
+    return frame, report
+
+
 def _write_report(
     out_dir: Path,
     *,
@@ -360,6 +396,7 @@ def _write_report(
     markets: list[str],
     index: pd.DatetimeIndex,
     distributions: dict[str, object],
+    category: dict[str, object] | None = None,
 ) -> None:
     report = {
         "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -379,6 +416,8 @@ def _write_report(
         },
         "distributions": distributions,
     }
+    if category is not None:
+        report["category"] = category
     (out_dir / "source_cache_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -430,6 +469,10 @@ def main() -> int:
         columns=markets,
     )
     frames["price_available"] = frames["trade_price"].notna().astype("float64")
+    category_report = None
+    if args.include_category:
+        frames["category_id"], category_report = build_category_frame(master, frames["trade_price"])
+        category_report = {"master_file": str(master_file), **category_report}
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, frame in frames.items():
@@ -441,7 +484,7 @@ def main() -> int:
     market_meta.to_parquet(out_dir / "market_meta.parquet", index=False)
     _write_report(
         out_dir, raw_dir=raw_dir, frames=frames, markets=markets, index=index,
-        distributions=distribution_report,
+        distributions=distribution_report, category=category_report,
     )
 
     print(f"Wrote Korean ETF source cache to {out_dir}")
@@ -458,6 +501,11 @@ def main() -> int:
         "Wrote: trade_price, total_return_price, signal_price, candle_acc_trade_volume, "
         "candle_acc_trade_price, price_available, market_warning, market_meta"
     )
+    if category_report is not None:
+        print(
+            f"Wrote: category_id (current master Category, markets={category_report['markets']}, "
+            f"without category={category_report['markets_without_category']})"
+        )
     return 0
 
 

@@ -1046,7 +1046,12 @@ def _portfolio_vol_multiplier_series(
     base_target: pd.DataFrame,
     prices: pd.DataFrame,
     spec: PortfolioVolTargetSpec,
+    rows: np.ndarray | None = None,
 ) -> pd.Series:
+    """Per-row multiplier from the covariance of the `window` returns before the row.
+
+    rows (optional boolean array) limits the computation to those rows; the others keep the fallback.
+    """
     _validate_portfolio_vol_target_spec(spec)
     window = int(spec.window)
     periods_per_year = int(spec.periods_per_year)
@@ -1068,7 +1073,7 @@ def _portfolio_vol_multiplier_series(
     multipliers = np.full(len(base_target.index), fallback, dtype=float)
 
     for position in range(len(base_target.index)):
-        if position < window + 1:
+        if position < window + 1 or (rows is not None and not rows[position]):
             continue
 
         weight_row = base_values[position]
@@ -1256,19 +1261,18 @@ def build_weight_frame_v2(
     return target.where(target_eligible, 0.0)
 
 
-TARGET_AVERAGE_WEIGHTINGS = ("long_short_equal", "equal", "fixed")
+TARGET_AVERAGE_WEIGHTINGS = ("long_short_equal", "equal", "fixed", "rank_fixed")
 
 
 def _validate_target_average(spec: WeightSpec) -> None:
     if spec.weighting not in TARGET_AVERAGE_WEIGHTINGS:
         raise ValueError(f"target_average supports weighting {list(TARGET_AVERAGE_WEIGHTINGS)} only")
-    if is_change_only_weight_output(spec):
-        raise ValueError("target_average cannot be combined with change_only output")
-    if _normalize_frequency(spec.output_mode) not in {"", "dense"}:
-        raise ValueError("target_average requires the default output_mode")
-    for name in ("hedge", "portfolio_vol_target", "defensive_sleeve"):
-        if getattr(spec, name) is not None:
-            raise ValueError(f"target_average cannot be combined with {name}")
+    if is_change_only_rebalance_frequency(spec.rebalance_frequency):
+        raise ValueError("target_average cannot be combined with a change_only rebalance_frequency")
+    if _normalize_frequency(spec.output_mode) not in {"", "dense"} and not _is_change_only_output_mode(spec.output_mode):
+        raise ValueError("target_average supports output_mode '', 'dense' or 'change_only'")
+    if spec.hedge is not None:
+        raise ValueError("target_average cannot be combined with hedge")
     if spec.gross_exposure_update_frequency:
         raise ValueError("target_average cannot be combined with gross_exposure_update_frequency")
 
@@ -1287,10 +1291,17 @@ def _target_average_frame(
     target. Before `periods` schedule rows exist the first schedule target
     fills the missing ones. Rows between schedule rows hold (NaN);
     cache-ineligible cells are zero on every row, as in the ordinary output.
+
+    The schedule targets include rank_fixed weights, position scores, gross
+    exposure and the defensive sleeve as the ordinary output on those rows.
+    portfolio_vol_target scales the averaged target on schedule rows only,
+    with the covariance of the returns before the row. change_only output then
+    drops schedule rows whose target equals the previous one.
     """
     _validate_target_average(spec)
     average = spec.target_average
-    base_spec = replace(spec, target_average=None, rebalance_frequency=average.frequency)
+    base_spec = replace(spec, target_average=None, rebalance_frequency=average.frequency,
+                        portfolio_vol_target=None, output_mode="")
     raw = build_weight_frame_v2(selection_mask, base_spec, feature_frames, base_eligible_mask=base_eligible_mask)
     schedule = _rebalance_mask(raw.index, average.frequency).to_numpy(dtype=bool)
     targets = raw.loc[schedule].ffill().fillna(0.0)
@@ -1313,10 +1324,35 @@ def _target_average_frame(
                 averaged[row] = state
     result = pd.DataFrame(np.nan, index=selection_mask.index, columns=selection_mask.columns)
     result.loc[schedule, :] = averaged
+    if spec.portfolio_vol_target is not None:
+        result = _scheduled_portfolio_vol_target(result, schedule, spec.portfolio_vol_target, feature_frames)
+    if _is_change_only_output_mode(spec.output_mode):
+        result = to_change_only_target_frame(result.ffill().fillna(0.0), scope=spec.change_only_scope)
     usage = feature_frames.get(CACHE_ELIGIBILITY_FRAME) if feature_frames is not None else None
     if usage is not None:
         eligible = usage.reindex(index=result.index, columns=result.columns).eq(True)
         result = result.where(eligible, 0.0)
+    return result
+
+
+def _scheduled_portfolio_vol_target(
+    target: pd.DataFrame,
+    schedule: np.ndarray,
+    spec: PortfolioVolTargetSpec,
+    feature_frames: dict[str, pd.DataFrame] | None,
+) -> pd.DataFrame:
+    """Scale schedule rows of an averaged target (NaN between them) by the volatility multiplier."""
+    _validate_portfolio_vol_target_spec(spec)
+    feature_name = str(spec.price_feature)
+    if feature_frames is None or feature_name not in feature_frames:
+        raise ValueError(f"Missing portfolio volatility price feature for weights_v2: {feature_name}")
+    prices = feature_frames[feature_name].reindex(index=target.index)
+    if prices.index.has_duplicates:
+        raise ValueError("portfolio_vol_target price feature index must be unique")
+    held = target.ffill().fillna(0.0)
+    multipliers = _portfolio_vol_multiplier_series(held, prices.reindex(columns=held.columns), spec, rows=schedule)
+    result = target.copy()
+    result.loc[schedule, :] = held.loc[schedule].mul(multipliers.loc[schedule], axis=0).to_numpy()
     return result
 
 

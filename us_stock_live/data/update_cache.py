@@ -75,19 +75,102 @@ def _coerce_bool(value: Any, *, default: bool) -> bool:
     raise ValueError(f"Cannot parse boolean value: {value!r}")
 
 
-def _drop_recent_incomplete_signal_rows(source_cache_dir: Path, *, recent_rows: int, dry_run: bool) -> None:
-    if recent_rows <= 0:
+RESERVED_CACHE_NAMES = {"signal_price", "trade_price", "market_warning", "market_meta"}
+
+
+def _reference_tickers(data: dict[str, Any]) -> dict[str, list[str]]:
+    """Profile data.reference_tickers: {"tip_price": ["TIP"]} -> separate <name>.parquet files.
+
+    Reference prices stay out of signal_price.parquet so they never enter the strategy's cross-section ranks.
+    """
+    raw = data.get("reference_tickers") or {}
+    if not isinstance(raw, dict):
+        raise ValueError("Profile data.reference_tickers must be an object of {cache_name: [tickers]}")
+    result: dict[str, list[str]] = {}
+    for name, tickers in raw.items():
+        name = str(name).strip()
+        if not name.isidentifier() or name in RESERVED_CACHE_NAMES:
+            raise ValueError(f"Invalid reference_tickers cache name: {name!r}")
+        if isinstance(tickers, str) or not tickers or not all(str(t).strip() for t in tickers):
+            raise ValueError(f"reference_tickers.{name} must be a non-empty list of tickers")
+        result[name] = [str(t).strip() for t in tickers]
+    return result
+
+
+def _download_command(
+    tickers: list[str],
+    *,
+    trade_csv: Path,
+    signal_csv: Path,
+    data: dict[str, Any],
+    signal_only: bool,
+    period: str,
+    start: str,
+    end: str,
+) -> list[str]:
+    command = [
+        sys.executable,
+        "scripts/build_fx_adjusted_stock_universe.py",
+        "--tickers",
+        ",".join(tickers),
+        "--out-csv",
+        str(trade_csv),
+        "--signal-out-csv",
+        str(signal_csv),
+        "--interval",
+        str(data.get("interval", "1d")),
+        "--price-field",
+        str(data.get("price_field", "Close")),
+        "--fx-series",
+        str(data.get("fx_series", "DEXKOUS")),
+    ]
+    if signal_only:
+        command.append("--signal-only")
+    if period:
+        command.extend(["--period", str(period)])
+    else:
+        if start:
+            command.extend(["--start", str(start)])
+        if end:
+            command.extend(["--end", str(end)])
+    return command
+
+
+def _align_reference_to_signal(source_cache_dir: Path, name: str, *, dropped_dates: list[pd.Timestamp], dry_run: bool) -> None:
+    """Keep reference rows only up to the last signal_price date and drop the dates signal_price dropped."""
+    if dry_run:
+        print(f"reference_align=dry_run name={name}")
         return
+    signal = pd.read_parquet(source_cache_dir / "signal_price.parquet")
+    reference_path = source_cache_dir / f"{name}.parquet"
+    reference = pd.read_parquet(reference_path).sort_index()
+    keep = (reference.index <= signal.index.max()) & ~reference.index.isin(pd.DatetimeIndex(dropped_dates))
+    aligned = reference.loc[keep]
+    if aligned.empty:
+        raise ValueError(f"Refusing to write empty {name}.parquet after aligning to signal_price")
+    aligned.to_parquet(reference_path)
+    print(
+        f"reference_align=updated name={name} dropped={int((~keep).sum())} rows={len(aligned)} "
+        f"latest={aligned.index.max().date()}"
+    )
+
+
+def _drop_recent_incomplete_signal_rows(
+    source_cache_dir: Path, *, recent_rows: int, dry_run: bool
+) -> list[pd.Timestamp]:
+    """Drop incomplete latest signal_price rows; returns the dropped dates."""
+    if recent_rows <= 0:
+        return []
 
     signal_path = source_cache_dir / "signal_price.parquet"
     if not signal_path.exists():
         print(f"signal_completeness_check=skipped missing={signal_path}")
-        return
+        return []
 
     prices = pd.read_parquet(signal_path).sort_index()
     if prices.empty:
         print(f"signal_completeness_check=skipped empty={signal_path}")
-        return
+        return []
 
     recent = prices.tail(recent_rows)
     incomplete_mask = recent.isna().any(axis=1)
@@ -98,7 +181,7 @@ def _drop_recent_incomplete_signal_rows(source_cache_dir: Path, *, recent_rows: 
             "signal_completeness_check=ok "
             f"latest={latest.date()} columns={prices.shape[1]} recent_rows={len(recent)}"
         )
-        return
+        return []
 
     for timestamp in incomplete_dates:
         missing = prices.columns[prices.loc[timestamp].isna()].tolist()
@@ -116,13 +199,14 @@ def _drop_recent_incomplete_signal_rows(source_cache_dir: Path, *, recent_rows: 
             "signal_completeness_check=dry_run "
             f"would_drop={len(incomplete_dates)} remaining_rows={len(cleaned)}"
         )
-        return
+        return incomplete_dates
 
     cleaned.to_parquet(signal_path)
     print(
         "signal_completeness_check=updated "
         f"dropped={len(incomplete_dates)} rows={len(cleaned)} latest={cleaned.index.max().date()}"
     )
+    return incomplete_dates
 
 
 def main() -> int:
@@ -144,35 +228,16 @@ def main() -> int:
     end = args.end or data.get("end") or ""
     build_trade_price = _coerce_bool(data.get("build_trade_price"), default=True)
 
+    reference_tickers = _reference_tickers(data)
+
     trade_csv.parent.mkdir(parents=True, exist_ok=True)
     signal_csv.parent.mkdir(parents=True, exist_ok=True)
     source_cache_dir.mkdir(parents=True, exist_ok=True)
 
-    download_command = [
-        sys.executable,
-        "scripts/build_fx_adjusted_stock_universe.py",
-        "--tickers",
-        ",".join(tickers),
-        "--out-csv",
-        str(trade_csv),
-        "--signal-out-csv",
-        str(signal_csv),
-        "--interval",
-        str(data.get("interval", "1d")),
-        "--price-field",
-        str(data.get("price_field", "Close")),
-        "--fx-series",
-        str(data.get("fx_series", "DEXKOUS")),
-    ]
-    if not build_trade_price:
-        download_command.append("--signal-only")
-    if period:
-        download_command.extend(["--period", str(period)])
-    else:
-        if start:
-            download_command.extend(["--start", str(start)])
-        if end:
-            download_command.extend(["--end", str(end)])
+    window = {"period": period, "start": start, "end": end}
+    download_command = _download_command(
+        tickers, trade_csv=trade_csv, signal_csv=signal_csv, data=data, signal_only=not build_trade_price, **window
+    )
 
     trade_cache_command = [
         sys.executable,
@@ -201,11 +266,38 @@ def main() -> int:
     if build_trade_price:
         _run(trade_cache_command, dry_run=args.dry_run)
     _run(signal_cache_command, dry_run=args.dry_run)
-    _drop_recent_incomplete_signal_rows(
+    dropped_dates = _drop_recent_incomplete_signal_rows(
         source_cache_dir,
         recent_rows=int(args.recent_completeness_rows),
         dry_run=bool(args.dry_run),
     )
+    for name, reference in reference_tickers.items():
+        reference_csv = signal_csv.with_name(f"{signal_csv.stem}_{name}.csv")
+        _run(
+            _download_command(
+                reference,
+                trade_csv=trade_csv.with_name(f"{trade_csv.stem}_{name}_unused.csv"),
+                signal_csv=reference_csv,
+                data=data,
+                signal_only=True,
+                **window,
+            ),
+            dry_run=args.dry_run,
+        )
+        _run(
+            [
+                sys.executable,
+                "scripts/build_price_only_source_cache.py",
+                "--input-csv",
+                str(reference_csv),
+                "--out-dir",
+                str(source_cache_dir),
+                "--output-column-name",
+                name,
+            ],
+            dry_run=args.dry_run,
+        )
+        _align_reference_to_signal(source_cache_dir, name, dropped_dates=dropped_dates, dry_run=bool(args.dry_run))
     print(f"updated_source_cache_dir={source_cache_dir}")
     return 0
 

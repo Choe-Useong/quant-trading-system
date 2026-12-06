@@ -277,27 +277,6 @@ def _map_period_series_to_daily(
     return mapped.reindex(series.index)
 
 
-def _calendar_mean_series(
-    series: pd.Series,
-    *,
-    freq: str,
-    signal_timing: str,
-) -> pd.Series:
-    valid = series.dropna().astype(float)
-    if valid.empty:
-        return pd.Series(np.nan, index=series.index, name=series.name, dtype=float)
-
-    period_freq = _normalize_period_freq(freq)
-    period_index = valid.index.to_period(period_freq)
-    period_mean = valid.groupby(period_index).mean()
-    return _map_period_series_to_daily(
-        series,
-        period_mean,
-        freq=period_freq,
-        signal_timing=signal_timing,
-    )
-
-
 def _map_period_frame_to_daily(
     frame: pd.DataFrame,
     period_values: pd.DataFrame,
@@ -1804,11 +1783,6 @@ def _clip_frame(frame: pd.DataFrame, lower: float, upper: float) -> pd.DataFrame
     if lower > upper:
         raise ValueError("clip lower must be <= upper")
     return frame.astype(float).clip(lower=lower, upper=upper)
-
-
-def _bucket_frame(ranks: pd.DataFrame, counts: pd.Series, quantiles: int) -> pd.DataFrame:
-    bucket = 1.0 + np.floor((ranks.sub(1.0)).mul(float(quantiles)).div(counts, axis=0))
-    return bucket.where(ranks.notna())
 
 
 def _apply_transform(

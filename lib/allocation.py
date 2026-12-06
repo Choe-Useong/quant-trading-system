@@ -186,6 +186,29 @@ def build_allocated_weight_frame(
     return combined.sort_index().sort_index(axis=1), metadata_by_market, source_names
 
 
+def weight_columns() -> list[str]:
+    """Columns of a sparse weights.csv, as written by compress_weight_frame_to_rows."""
+    return [
+        "date_utc",
+        "date_kst",
+        "market",
+        "korean_name",
+        "english_name",
+        "market_warning",
+        "feature_column",
+        "feature_value",
+        "rank",
+        "selected_rank",
+        "weight_rank",
+        "target_weight",
+        "gross_exposure",
+        "weighting",
+        "rebalance_frequency",
+        "weights_name",
+        "universe_name",
+    ]
+
+
 def _date_kst_from_timestamp(timestamp: pd.Timestamp) -> str:
     return (timestamp + pd.Timedelta(hours=9)).isoformat()
 
