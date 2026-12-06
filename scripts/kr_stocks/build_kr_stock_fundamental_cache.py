@@ -19,6 +19,7 @@ from scripts.kr_stocks.dart_xbrl import (  # noqa: E402
     XBRL_ITEM_COLUMNS,
     annual_filing_versions,
     extract_period_ym,
+    multi_period_year_periods,
 )
 
 DEFAULT_RAW_DIR = ROOT / "data" / "kr_stocks" / "raw"
@@ -59,6 +60,27 @@ ZERO_AS_MISSING_COLUMNS = frozenset(
         "fundamental_capital_stock",
     }
 )
+
+# A fiscal period that ends fewer days after the previous annual-report period is not a
+# full year (same lower bound as the XBRL annual-duration check). DATA-024/025.
+SUB_ANNUAL_PERIOD_DAYS = 350
+FLOW_VALUE_COLUMNS = (
+    "fundamental_revenue",
+    "fundamental_operating_profit",
+    "fundamental_net_income",
+    "fundamental_pretax_income",
+)
+
+# financial_sector_flag: KRX industry labels (point-in-time industry_id frame).
+FINANCIAL_SECTOR_FLAG_FILE = "financial_sector_flag.parquet"
+FINANCIAL_INDUSTRIES = frozenset({"은행", "보험", "증권"})
+OTHER_FINANCE_INDUSTRIES = frozenset({"기타금융", "금융"})  # KOSPI / KOSDAQ label
+# KSIC 64992 covers financial and non-financial holding companies alike; only a
+# financial holding company may use "금융지주" in its name (금융지주회사법 제5조의3).
+HOLDING_COMPANY_KSIC = "64992"
+FINANCIAL_HOLDING_NAME = "금융지주"
+# A REIT must carry "부동산투자회사" in its name (부동산투자회사법).
+REIT_NAME = "부동산투자회사"
 
 DERIVED_ABSOLUTE_EVENT_COLUMNS = [
     "fundamental_beginning_total_equity",
@@ -123,6 +145,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Build point-in-time trailing cash-dividend amount proxy frames. "
             "Payments become available on the day after the cash payment date."
+        ),
+    )
+    parser.add_argument(
+        "--include-financial-sector-flag",
+        action="store_true",
+        help=(
+            f"Also write {FINANCIAL_SECTOR_FLAG_FILE} (1 = bank, insurer, securities, other "
+            "finance except non-financial holding companies, or REIT). Needs industry_id "
+            "and industry_labels.json in --source-cache-dir and induty_code in the corp map."
         ),
     )
     parser.add_argument(
@@ -1091,6 +1122,123 @@ def _select_financial_statements(summary: pd.DataFrame) -> pd.DataFrame:
     return selected
 
 
+def _mask_sub_annual_statements(
+    statements: pd.DataFrame, disclosures: pd.DataFrame
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Blank summary values that do not describe one full fiscal year (DATA-024, DATA-025).
+
+    Fiscal-period ends come from the annual-report periods in the filing list; only
+    periods ending before a row's own fiscal end are used.
+    - Another period ending earlier in the same calendar year (multi_period_year_periods:
+      REITs with 6- or 3-month periods, a fiscal-month change): the whole summary row is
+      blanked. With --use-xbrl-versions the final filing's XBRL then supplies the
+      point-in-time items; its revenue and profits are not annual and stay missing.
+    - Otherwise a previous period ending fewer than SUB_ANNUAL_PERIOD_DAYS days earlier (a
+      short transition year): revenue and profits cover only that short period and are
+      blanked; point-in-time items (assets, liabilities, equity, capital) stay.
+    """
+    versions = annual_filing_versions(disclosures)
+    month_end = pd.offsets.MonthEnd(0)
+    periods = versions[["corp_code", "period_ym"]].drop_duplicates()
+    periods = pd.DataFrame(
+        {
+            "corp_code": periods["corp_code"].to_numpy(),
+            "_period_end": pd.to_datetime(periods["period_ym"], format="%Y%m") + month_end,
+        }
+    )
+    out = statements.copy()
+    period_ym = out["basDt"].str.slice(0, 6)
+    fiscal_end = pd.to_datetime(period_ym, format="%Y%m", errors="coerce") + month_end
+    rows = pd.DataFrame(
+        {"_row": np.arange(len(out)), "corp_code": out["corp_code"].to_numpy(), "_fiscal_end": fiscal_end.to_numpy()}
+    )
+    earlier = rows.merge(periods, on="corp_code", how="inner")
+    earlier = earlier[earlier["_period_end"] < earlier["_fiscal_end"]]
+    previous_end = earlier.groupby("_row")["_period_end"].max()
+    gap_days = (rows.set_index("_row")["_fiscal_end"] - previous_end.reindex(rows["_row"]).to_numpy()).dt.days
+
+    multi = multi_period_year_periods(versions)
+    aggregated = np.array([key in multi for key in zip(out["corp_code"], period_ym)], dtype=bool)
+    short = gap_days.lt(SUB_ANNUAL_PERIOD_DAYS).to_numpy() & ~aggregated
+    for column in RAW_VALUE_COLUMNS:
+        out.loc[aggregated, column] = np.nan
+    for column in FLOW_VALUE_COLUMNS:
+        out.loc[short, column] = np.nan
+    example_columns = ["stock_code", "basDt"]
+    diagnostics = {
+        "rule": (
+            "summary rows with another annual-report period earlier in the same calendar year "
+            "are blanked (point-in-time items may come from the final filing's XBRL); rows "
+            f"ending < {SUB_ANNUAL_PERIOD_DAYS} days after the previous period have revenue "
+            "and profits blanked"
+        ),
+        "multi_period_year_rows": int(aggregated.sum()),
+        "multi_period_year_codes": int(out.loc[aggregated, "stock_code"].nunique()),
+        "short_period_rows": int(short.sum()),
+        "short_period_codes": int(out.loc[short, "stock_code"].nunique()),
+        "short_period_examples": out.loc[short, example_columns].head(20).to_dict("records"),
+    }
+    return out, diagnostics
+
+
+def _financial_sector_flag(
+    corp_map: pd.DataFrame,
+    industry_id: pd.DataFrame,
+    industry_labels: dict[str, str],
+    *,
+    index: pd.DatetimeIndex,
+    columns: pd.Index,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """1.0 for banks, insurers, securities firms, other financial companies and REITs.
+
+    The industry is the latest KRX snapshot on or before each date (industry_id). A
+    company labelled other-finance (기타금융, KOSDAQ 금융) is not financial when its
+    OpenDART industry code is the holding-company code and its name lacks "금융지주"
+    (a non-financial holding company such as SK or CJ). REITs are flagged on every date
+    by name. A date before any snapshot of a stock counts as non-financial unless REIT.
+    """
+    if "induty_code" not in corp_map.columns:
+        raise ValueError(
+            "The corp map has no induty_code; run update_kr_stock_fundamentals.py "
+            "--company-industry-only first"
+        )
+    names = corp_map.assign(stock_code=corp_map["stock_code"].map(_normalize_code)).drop_duplicates(
+        "stock_code", keep="last"
+    ).set_index("stock_code")
+    corp_name = names["corp_name"].reindex(columns).fillna("").astype(str)
+    induty = names["induty_code"].reindex(columns).fillna("").astype(str).str.strip()
+    reit = corp_name.str.contains(REIT_NAME, regex=False)
+    non_financial_holding = induty.eq(HOLDING_COMPANY_KSIC) & ~corp_name.str.contains(
+        FINANCIAL_HOLDING_NAME, regex=False
+    )
+
+    ids = industry_id.reindex(index=index, columns=columns).ffill()
+    financial_ids = [float(key) for key, label in industry_labels.items() if label in FINANCIAL_INDUSTRIES]
+    other_ids = [float(key) for key, label in industry_labels.items() if label in OTHER_FINANCE_INDUSTRIES]
+    financial = ids.isin(financial_ids).to_numpy()
+    other = ids.isin(other_ids).to_numpy() & ~non_financial_holding.to_numpy()[None, :]
+    flag = financial | other | reit.to_numpy()[None, :]
+    frame = pd.DataFrame(flag.astype("float32"), index=index, columns=columns)
+
+    last = frame.iloc[-1]
+    held_back = pd.Series(ids.isin(other_ids).to_numpy().any(axis=0), index=columns) & non_financial_holding
+    diagnostics = {
+        "rule": (
+            "KRX industry 은행/보험/증권, or 기타금융/금융 unless OpenDART KSIC "
+            f"{HOLDING_COMPANY_KSIC} without '{FINANCIAL_HOLDING_NAME}' in the name; "
+            f"REITs ('{REIT_NAME}' in the name) on every date; KSIC is the current profile"
+        ),
+        "flagged_codes_any_date": int(frame.any().sum()),
+        "flagged_codes_last_date": int(last.sum()),
+        "reit_codes": int(reit.sum()),
+        "non_financial_holding_codes_kept": int(held_back.sum()),
+        "other_finance_codes_without_induty_code": int(
+            (pd.Series(ids.isin(other_ids).to_numpy().any(axis=0), index=columns) & induty.eq("")).sum()
+        ),
+    }
+    return frame, diagnostics
+
+
 def _safe_ratio(numerator: pd.Series, denominator: pd.Series, *, positive: bool) -> pd.Series:
     valid = denominator.gt(0.0) if positive else denominator.ne(0.0)
     out = numerator.div(denominator.where(valid))
@@ -1297,6 +1445,7 @@ def _build_fundamental_events(
         how="inner",
         validate="many_to_one",
     )
+    statements, sub_annual_diagnostics = _mask_sub_annual_statements(statements, disclosures)
     version_diagnostics: dict[str, object] | None = None
     if xbrl_values is None:
         final_reports = _select_final_annual_disclosures(disclosures)
@@ -1361,6 +1510,7 @@ def _build_fundamental_events(
         "consolidated_rows": int(events["fnclDcd"].eq("110").sum()),
         "separate_fallback_rows": int(events["fnclDcd"].eq("120").sum()),
         "beginning_total_equity": beginning_equity_diagnostics,
+        "sub_annual_periods": sub_annual_diagnostics,
     }
     if version_diagnostics is not None:
         diagnostics["filing_versions"] = version_diagnostics
@@ -1626,6 +1776,24 @@ def main() -> int:
         "non_null": int(common_flag.notna().sum().sum()),
     }
     print(f"wrote: {out_dir / 'common_share_flag.parquet'}")
+
+    if args.include_financial_sector_flag:
+        industry_id = pd.read_parquet(_required_path(source_cache_dir / "industry_id.parquet"))
+        industry_id.index = pd.to_datetime(industry_id.index).normalize()
+        industry_id.columns = [_normalize_code(column) for column in industry_id.columns]
+        industry_labels = json.loads(
+            _required_path(source_cache_dir / "industry_labels.json").read_text(encoding="utf-8")
+        )
+        financial_flag, diagnostics["financial_sector_flag"] = _financial_sector_flag(
+            corp_map, industry_id, industry_labels, index=index, columns=columns
+        )
+        financial_flag.to_parquet(out_dir / FINANCIAL_SECTOR_FLAG_FILE)
+        frame_stats["financial_sector_flag"] = {
+            "rows": int(financial_flag.shape[0]),
+            "columns": int(financial_flag.shape[1]),
+            "non_null": int(financial_flag.notna().sum().sum()),
+        }
+        print(f"wrote: {out_dir / FINANCIAL_SECTOR_FLAG_FILE}")
 
     value_columns = list(DEFAULT_EVENT_COLUMNS)
     if args.include_absolute:

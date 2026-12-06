@@ -293,7 +293,10 @@ py scripts/build_factor_returns_v2.py --config-json configs/research/factors_kr_
   `portfolio_formation.csv`(정렬일별 종목 수·분위 경계·커버리지), `portfolio_members.parquet`(정렬일별 종목·비중), `factor_report.json`(팩터별 시작일·연평균·변동성·월간 t값, 월간 상관, 시장 포트폴리오 대 지수).
 - 국내 주식 설정: KOSPI 보통주 중 신호일에 거래가 있는 종목, 규모 중앙값 × 특성 30·70% 분위, 시가총액 가중, 수익률은 `total_return_price`, 엔진 실행은 거래량 기준.
   B/M = 공시된 최신 자본총계(`fundamental_total_equity`, 요약재무 `enpTcptAmt`) ÷ 시가총액을 매월 갱신하고 자본 0 이하는 뺀다. 모멘텀은 `trade_price`의 t−252~t−21 거래일 수익률이다.
-  재무값이 있는 종목이 유니버스의 절반을 넘는 2016-04 정렬부터 SMB·HML이 나온다(재무 원천이 2015 사업연도부터). 금융업은 재무값이 없어 B/M 정렬에서 빠진다.
+  재무값이 있는 종목이 유니버스의 절반을 넘는 2016-04 정렬부터 SMB·HML이 나온다(재무 원천이 2015 사업연도부터).
+  은행·보험·증권·기타금융(금융지주 포함, 일반 지주회사 제외)과 리츠는 `custom:financial_sector_flag`로 B/M을 가려
+  SMB·HML 정렬에서 뺀다(Fama–French 1992와 같은 처리). 시장 포트폴리오(MKT)와 규모 분위 경계에는 포함한다.
+  금융업은 재무 원천에도 2016년부터 일관된 자본총계가 없다.
   자본총계는 연결 기준이면 비지배지분을 포함한다. 숏 다리는 실제로 운용할 수 없는 이론값이고 비용을 넣지 않는다.
 
 ## Feature Spec
@@ -456,6 +459,7 @@ py scripts/build_factor_returns_v2.py --config-json configs/research/factors_kr_
 | `custom:fundamental_cash_dividend_available` | 금융위 주식배당 원천에서 해당 보통주를 식별할 수 있는지 여부 |
 | `custom:fundamental_cash_dividend_latest_fy_amount_proxy` | 기업별 최근 완료 사업연도에 속한 보통주 현금배당 총액 추정치 |
 | `custom:fundamental_cash_dividend_latest_fy_available` | 최근 완료 사업연도 배당총액의 지급일·배당기준일 주식수 연결이 완전한지 여부 |
+| `custom:financial_sector_flag` | 1 = 은행·보험·증권·기타금융(일반 지주회사 제외)·리츠, 0 = 그 외. 재무 캐시 빌드 `--include-financial-sector-flag`로 만들며 규칙은 아래 연간 재무값 절 |
 
 배당수익률은 `fundamental_cash_dividend_ttm_amount_proxy`를
 `market_cap`으로 나누어 계산합니다. 주당배당금을 배당기준일의
@@ -502,6 +506,28 @@ py scripts/build_factor_returns_v2.py --config-json configs/research/factors_kr_
 - 이미 공개된 사업연도보다 오래된 사업연도의 정정공시는 최신 값을 덮어쓰지 않습니다.
   사업연도 기준 배당·유통주식 변화 프레임도 같습니다.
 - 금융업(은행·보험·증권·금융지주)은 요약재무 원천에 행이 없어 연간 재무값이 없습니다.
+- 1년이 아닌 사업연도(DATA-024·025): 공시 목록의 사업보고서 결산월로 판정하며, 그 행보다 먼저
+  끝난 결산기만 봅니다.
+  - 같은 해에 먼저 끝난 결산기가 있는 행(6·3개월 결산 리츠, 결산월 변경 해)은 요약재무 값을
+    쓰지 않습니다. 요약재무가 이런 해를 한 행으로 합치면서 자산·자본 같은 시점 값을 더해 둔 경우가
+    있기 때문입니다(롯데리츠 2024 자본 22,076억 = 6월 말 10,381억 + 12월 말 11,695억).
+    `--use-xbrl-versions`이면 마지막 공시 XBRL의 결산일 자산·부채·자본을 씁니다(갱신 스크립트가
+    이 공시를 `final_multi_period_year`로 받음). 매출·이익은 1년치가 아니라 결측입니다.
+  - 그 밖에 직전 결산기와 350일 미만 차이 나는 행(결산월 변경으로 생긴 짧은 사업연도)은
+    매출·영업이익·순이익·세전이익과 이를 쓰는 비율(ROE·ROA·이익률)이 결측이고, 자산·부채·자본·
+    자본금은 그대로 씁니다.
+  - 결산월이 12월이 아닌 회사(3·6·9월 결산 등)는 결산 종료월로 공시와 연결되므로 해당하지 않습니다.
+- `--include-financial-sector-flag`(빌드 옵션): `financial_sector_flag.parquet`(`custom:financial_sector_flag`,
+  1 = 금융·리츠, 0 = 그 외, 결측 없음)를 씁니다. 날짜별 KRX 업종(소스 캐시의 `industry_id`, 그날까지의
+  마지막 월별 스냅샷)이 은행·보험·증권이면 1, 기타금융(KOSDAQ은 금융)이면 일반 지주회사를 빼고 1입니다.
+  일반 지주회사는 OpenDART 기업개황 업종코드가 지주회사(KSIC 64992)이면서 상호에 "금융지주"가 없는
+  회사입니다(SK·CJ·LG 등). 업종코드로는 금융지주와 일반 지주를 가를 수 없고, 금융지주회사가 아닌
+  회사는 상호에 그 문자를 쓸 수 없습니다(금융지주회사법 제5조의3). 리츠는 상호의 "부동산투자회사"
+  (부동산투자회사법상 의무 명칭)로 모든 날짜에 1입니다. 업종코드는 현재 기업개황 값이라 시점 기준이
+  아닙니다. 소스 캐시에 `industry_id`·`industry_labels.json`이, 회사 매핑에 `induty_code`가 있어야 합니다.
+- 회사 매핑(`fundamental_corp_map.parquet`)의 `induty_code`는 OpenDART 기업개황의 업종코드입니다.
+  새 회사는 일반 갱신에서 함께 저장되고, 기존 행의 빈 값은
+  `update_kr_stock_fundamentals.py --company-industry-only`로 채웁니다(다른 열은 바꾸지 않음).
 - 재무 캐시(보통주 플래그 포함)는 빌드 시점의 주가 달력으로 만들어집니다. 주가 캐시만 갱신한 뒤
   `custom:` 원천의 마지막 날짜가 같은 캐시의 `trade_price`보다 이르면 피처 계산이 오류로 멈춥니다
   (늘어난 기간이 조용히 결측이 되어 종목이 빠지는 것을 막기 위함). 이때

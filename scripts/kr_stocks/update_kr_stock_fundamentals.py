@@ -32,6 +32,7 @@ from scripts.kr_stocks.dart_xbrl import (  # noqa: E402
     XBRL_ITEM_COLUMNS,
     annual_filing_versions,
     instance_from_zip,
+    multi_period_year_periods,
     parse_annual_instance,
 )
 
@@ -375,6 +376,14 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Download only the annual-report XBRL targets from the existing raw "
             "corp map, disclosures and summary."
+        ),
+    )
+    parser.add_argument(
+        "--company-industry-only",
+        action="store_true",
+        help=(
+            "Fill empty induty_code (KSIC) values in the existing corp map from the "
+            "OpenDART company profile; nothing else is updated."
         ),
     )
     parser.add_argument(
@@ -954,15 +963,23 @@ def _xbrl_targets(
     and intermediate corrections); the final values come from the summary.
     final_missing_items: the final filing when the summary has a missing or
     zero item among XBRL_FILL_SUMMARY_COLUMNS.
+    final_multi_period_year: the final filing of a period that follows another
+    period in the same calendar year; the cache build does not use that summary
+    row (DATA-025) and takes point-in-time items from this XBRL.
     """
     versions = annual_filing_versions(disclosures)
     periods = _summary_periods_for_xbrl(corp_map, summary)
     merged = versions.merge(periods, on=["corp_code", "period_ym"], how="inner")
-    wanted = ~merged["is_final"] | merged["summary_missing"]
+    multi = multi_period_year_periods(versions)
+    multi_period = pd.Series(
+        [key in multi for key in zip(merged["corp_code"], merged["period_ym"])], index=merged.index
+    )
+    wanted = ~merged["is_final"] | merged["summary_missing"] | multi_period
     targets = merged[wanted].copy()
     targets["reason"] = targets["is_final"].map(
         {False: "earlier_version", True: "final_missing_items"}
     )
+    targets.loc[targets["is_final"] & multi_period.loc[targets.index], "reason"] = "final_multi_period_year"
     return targets[["rcept_no", "corp_code", "period_ym", "basDt", "reason"]].reset_index(drop=True)
 
 
@@ -1315,7 +1332,58 @@ def _fetch_company(
         "bizr_no": str(payload.get("bizr_no") or ""),
         "corp_cls": str(payload.get("corp_cls") or ""),
         "modify_date": str(payload.get("modify_date") or ""),
+        # KSIC industry code from the current company profile (not point-in-time).
+        "induty_code": str(payload.get("induty_code") or ""),
     }
+
+
+def _update_company_industry(
+    *,
+    client: HttpClient,
+    dart_key: str,
+    raw_dir: Path,
+    workers: int,
+    checkpoint_every: int,
+) -> dict[str, int]:
+    """Fill the corp map's empty induty_code values from the OpenDART company profile.
+
+    Only induty_code changes; rows that already have it are not requested again.
+    """
+    path = _required_raw(raw_dir / CORP_MAP_FILE)
+    corp_map = _read_existing(path)
+    if "induty_code" not in corp_map.columns:
+        corp_map["induty_code"] = ""
+    pending = corp_map.index[
+        corp_map["induty_code"].str.strip().eq("") & corp_map["corp_code"].str.strip().ne("")
+    ]
+    print(f"OpenDART company industry: pending {len(pending)} of {len(corp_map)}")
+    failures: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=max(int(workers), 1)) as pool:
+        futures = {
+            pool.submit(
+                _dart_json, client, DART_COMPANY_URL, {"corp_code": corp_map.at[row, "corp_code"]}, dart_key
+            ): row
+            for row in pending
+        }
+        for completed, future in enumerate(as_completed(futures), start=1):
+            row = futures[future]
+            try:
+                corp_map.at[row, "induty_code"] = str(future.result().get("induty_code") or "")
+            except (RuntimeError, OSError, ValueError) as exc:  # request, OpenDART status or JSON errors
+                failures[corp_map.at[row, "stock_code"]] = f"{type(exc).__name__}: {exc}"
+            if completed % max(int(checkpoint_every), 1) == 0:
+                _atomic_write_parquet(corp_map, path)
+            if completed % 100 == 0 or completed == len(futures):
+                print(f"OpenDART company industry progress: {completed}/{len(futures)}")
+    _atomic_write_parquet(corp_map, path)
+    if failures:
+        examples = dict(sorted(failures.items())[:10])
+        raise RuntimeError(
+            f"OpenDART company industry lookup failed for {len(failures)} codes; "
+            f"completed rows are saved, rerun the same command. examples={examples}"
+        )
+    filled = corp_map["induty_code"].str.strip().ne("")
+    return {"rows": len(corp_map), "requested": len(pending), "with_induty_code": int(filled.sum())}
 
 
 def _build_corp_map(
@@ -1932,11 +2000,30 @@ def main() -> int:
         int(bool(args.stock_issuance_only))
         + int(bool(args.dividends_only))
         + int(bool(args.xbrl_versions_only))
+        + int(bool(args.company_industry_only))
     ) > 1:
         raise ValueError(
-            "--stock-issuance-only, --dividends-only and --xbrl-versions-only "
-            "cannot be used together"
+            "--stock-issuance-only, --dividends-only, --xbrl-versions-only and "
+            "--company-industry-only cannot be used together"
         )
+    if args.company_industry_only:
+        client = HttpClient(
+            timeout=args.timeout_seconds,
+            retries=args.request_retries,
+            sleep_seconds=args.request_sleep_seconds,
+            max_requests_per_minute=args.dart_max_requests_per_minute,
+            max_requests=args.dart_max_requests_per_run,
+            service_name="OpenDART",
+        )
+        stats = _update_company_industry(
+            client=client,
+            dart_key=_required_env("OPENDART_API_KEY"),
+            raw_dir=raw_dir,
+            workers=args.max_workers,
+            checkpoint_every=args.checkpoint_every,
+        )
+        print(f"company_industry: {stats} api_requests={client.request_count}")
+        return 0
     if args.xbrl_versions_only:
         dart_key = _required_env("OPENDART_API_KEY")
         xbrl_client = HttpClient(
