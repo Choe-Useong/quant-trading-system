@@ -7,7 +7,7 @@
 <table width="100%">
   <tr>
     <td colspan="4" width="70%" valign="top"><a href="assets/kr_stock_case.png"><img src="assets/kr_stock_case.png" alt="국내 주식 백테스트 성과 및 낙폭" width="1100"></a></td>
-    <td colspan="2" width="30%" valign="top"><strong>전체 기간</strong><br>2016.01–2026.11<br><br><strong>전략 성과</strong><br>CAGR <strong>32.73%</strong><br>MDD <strong>-54.52%</strong><br>Sharpe <strong>1.01</strong><br><br><strong>KOSPI200</strong><br>CAGR 12.28%<br>MDD -47.82%</td>
+    <td colspan="2" width="30%" valign="top"><strong>전체 기간</strong><br>2016.01–2026.11<br><br><strong>전략 성과</strong><br>CAGR <strong>35.37%</strong><br>MDD <strong>-52.26%</strong><br>Sharpe <strong>1.08</strong><br><br><strong>KOSPI200 TR</strong><br>CAGR 14.66%<br>MDD -47.35%</td>
   </tr>
   <tr><th colspan="6" align="left">01 / 전략 구성</th></tr>
   <tr>
@@ -29,15 +29,15 @@
   <tr><th colspan="6" align="left">02 / 통계 검증</th></tr>
   <tr>
     <td colspan="2" width="33%" align="center" valign="top"><strong>후보군</strong><br>모멘텀 9·12·15·18개월<br>최근 제외 0·1·2·3개월 (16개)</td>
-    <td colspan="2" width="33%" align="center" valign="top"><strong>SPA p값</strong><br><strong>0.0272</strong></td>
-    <td colspan="2" width="33%" align="center" valign="top"><strong>PBO</strong><br><strong>15.08%</strong></td>
+    <td colspan="2" width="33%" align="center" valign="top"><strong>SPA p값</strong><br><strong>0.0278</strong></td>
+    <td colspan="2" width="33%" align="center" valign="top"><strong>PBO</strong><br><strong>13.89%</strong></td>
   </tr>
   <tr><th colspan="6" align="left">Walk-Forward · 2018.01–2026.01</th></tr>
   <tr>
-    <td colspan="3" width="50%" valign="top"><strong>Rolling</strong><br>CAGR <strong>20.19%</strong><br>MDD -64.55%</td>
-    <td colspan="3" width="50%" valign="top"><strong>Expanding</strong><br>CAGR <strong>21.94%</strong><br>MDD -58.86%</td>
+    <td colspan="3" width="50%" valign="top"><strong>Rolling</strong><br>CAGR <strong>22.03%</strong><br>MDD -63.50%</td>
+    <td colspan="3" width="50%" valign="top"><strong>Expanding</strong><br>CAGR <strong>24.01%</strong><br>MDD -57.64%</td>
   </tr>
-  <tr><td colspan="6" valign="top"><strong>동일기간 KOSPI200</strong><br>CAGR 8.77%<br>MDD -41.05%</td></tr>
+  <tr><td colspan="6" valign="top"><strong>동일기간 KOSPI200 TR</strong><br>CAGR 11.19%<br>MDD -38.20%</td></tr>
 </table>
 
 ---

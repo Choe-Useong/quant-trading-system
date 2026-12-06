@@ -9,7 +9,7 @@
 | 항목 | 설정 |
 | --- | --- |
 | 기간 | 2016-01-04 ~ 2026-11-19 |
-| 가격 데이터 | KRX 정규장 종가 · KRX 기준가 수정계수 반영 · 상장폐지 종목 포함 |
+| 가격 데이터 | KRX 정규장 종가 · KRX 기준가 수정계수 반영 · 현금배당 재투자 총수익 가격 · 상장폐지 종목 포함 |
 | 유니버스 | KOSPI 보통주 · 전월 평균 시가총액 상위 100개 |
 | 업종 기준 | 전월 말 업종 분류 · 동일 업종 3종목 이상 |
 | 신호 계산 | 일별 수익률의 업종 내 백분위 → 월평균 |
@@ -24,29 +24,29 @@
 
 <table width="100%">
   <tr>
-    <td width="50%" rowspan="10" valign="top"><a href="assets/kr_stock_case.png"><img src="assets/kr_stock_case.png" alt="국내 주식 전략과 KOSPI200의 성과 지수 및 낙폭" width="100%"></a></td>
-    <th width="16%" align="left">지표</th><th width="17%" align="right">전략</th><th width="17%" align="right">KOSPI200</th>
+    <td width="50%" rowspan="10" valign="top"><a href="assets/kr_stock_case.png"><img src="assets/kr_stock_case.png" alt="국내 주식 전략과 KOSPI200 총수익지수의 성과 지수 및 낙폭" width="100%"></a></td>
+    <th width="16%" align="left">지표</th><th width="17%" align="right">전략</th><th width="17%" align="right">KOSPI200 TR</th>
   </tr>
-  <tr><td align="left" valign="top">누적수익률</td><td align="right" valign="top">1,904.74%</td><td align="right" valign="top">240.78%</td></tr>
-  <tr><td align="left" valign="top">CAGR</td><td align="right" valign="top"><strong>32.73%</strong></td><td align="right" valign="top">12.28%</td></tr>
-  <tr><td align="left" valign="top">MDD</td><td align="right" valign="top"><strong>-54.52%</strong></td><td align="right" valign="top">-47.82%</td></tr>
-  <tr><td align="left" valign="top">연환산 변동성</td><td align="right" valign="top">30.50%</td><td align="right" valign="top">25.65%</td></tr>
-  <tr><td align="left" valign="top">Sharpe</td><td align="right" valign="top">1.01</td><td align="right" valign="top">0.50</td></tr>
-  <tr><td align="left" valign="top">Calmar</td><td align="right" valign="top">0.60</td><td align="right" valign="top">0.26</td></tr>
+  <tr><td align="left" valign="top">누적수익률</td><td align="right" valign="top">2,369.08%</td><td align="right" valign="top">325.52%</td></tr>
+  <tr><td align="left" valign="top">CAGR</td><td align="right" valign="top"><strong>35.37%</strong></td><td align="right" valign="top">14.66%</td></tr>
+  <tr><td align="left" valign="top">MDD</td><td align="right" valign="top"><strong>-52.26%</strong></td><td align="right" valign="top">-47.35%</td></tr>
+  <tr><td align="left" valign="top">연환산 변동성</td><td align="right" valign="top">30.49%</td><td align="right" valign="top">25.65%</td></tr>
+  <tr><td align="left" valign="top">Sharpe</td><td align="right" valign="top">1.08</td><td align="right" valign="top">0.58</td></tr>
+  <tr><td align="left" valign="top">Calmar</td><td align="right" valign="top">0.68</td><td align="right" valign="top">0.31</td></tr>
   <tr><td align="left" valign="top">정보비율(IR)</td><td align="right" valign="top">0.80</td><td align="right" valign="top">—</td></tr>
-  <tr><td align="left" valign="top">최장 회복기간</td><td align="right" valign="top">675거래일</td><td align="right" valign="top">—</td></tr>
-  <tr><td align="left" valign="top">순손익 집중</td><td align="right" valign="top">SK스퀘어·SK하이닉스·효성중공업 합계 65.5%</td><td align="right" valign="top">—</td></tr>
+  <tr><td align="left" valign="top">최장 회복기간</td><td align="right" valign="top">651거래일</td><td align="right" valign="top">—</td></tr>
+  <tr><td align="left" valign="top">순손익 집중</td><td align="right" valign="top">SK스퀘어·SK하이닉스·효성중공업 합계 64.4%</td><td align="right" valign="top">—</td></tr>
 </table>
 
-**지표 산출 기준:** 국내 주식·미국 ETF는 일봉 연 252개, BTC 현물은 1시간봉 연 8,760개 수익률 관측치로 CAGR·변동성·Sharpe·IR을 연환산했다. 전체 기간 성과와 Walk-Forward OOS에도 같은 연환산 계수를 사용한다. 동일 기간 비교표의 고정 설정·벤치마크는 비교 구간 첫 관측값을 기준으로 계산했고, Walk-Forward Rolling·Expanding은 초기자금을 기준으로 첫 봉 진입 비용까지 반영한 OOS 성과다. Sharpe는 무위험수익률을 뺀 초과수익 기준이며, 국내 주식·미국 ETF·BTC 현물은 원화 수익률이므로 원화 CD 91일물(한국은행 ECOS), 알트코인 선물은 USDT 수익률이므로 미국 3개월 국채(FRED DTB3)를 쓴다. IR은 벤치마크 대비 일별 초과수익의 평균을 표준편차로 나눠 연환산한 값이다.
+**지표 산출 기준:** 국내 주식·미국 ETF는 일봉 연 252개, BTC 현물은 1시간봉 연 8,760개 수익률 관측치로 CAGR·변동성·Sharpe·IR을 연환산했다. 전체 기간 성과와 Walk-Forward OOS에도 같은 연환산 계수를 사용한다. 동일 기간 비교표의 고정 설정·벤치마크는 비교 구간 첫 관측값을 기준으로 계산했고, Walk-Forward Rolling·Expanding은 초기자금을 기준으로 첫 봉 진입 비용까지 반영한 OOS 성과다. Sharpe는 무위험수익률을 뺀 초과수익 기준이며, 국내 주식·미국 ETF·BTC 현물은 원화 수익률이므로 원화 CD 91일물(한국은행 ECOS), 알트코인 선물은 USDT 수익률이므로 미국 3개월 국채(FRED DTB3)를 쓴다. IR은 벤치마크 대비 일별 초과수익의 평균을 표준편차로 나눠 연환산한 값이다. 국내 주식 가격은 현금배당을 재투자한 총수익 가격이고, 벤치마크 KOSPI200 TR은 2017-11-21부터 KODEX 200TR의 공식 지수값, 그 전은 시가총액 가중 시장 배당수익률을 KOSPI200에 더해 이은 근사다.
 
 ### 1.3 검증 · 동일 기간 비교
 
 | 검증 | 설정·결과 |
 | --- | --- |
 | 후보군 | 모멘텀 9·12·15·18개월 × 최근 제외 0·1·2·3개월 = 16개 |
-| SPA | 5,000회 재표집 · **p=0.0272** |
-| PBO | 12개월 구간 10개 · 양방향 252개 조합 · **15.08%** |
+| SPA | 5,000회 재표집 · **p=0.0278** |
+| PBO | 12개월 구간 10개 · 양방향 252개 조합 · **13.89%** |
 | WF | IS 24개월 · STEP 12개월 · OOS 12개월, 8개 적용 구간 · Rolling / Expanding |
 | WF OOS | 2018-01-04 ~ 2026-01-02 |
 
@@ -54,10 +54,10 @@
 
 | 방식 | CAGR | MDD | Sharpe |
 | --- | ---: | ---: | ---: |
-| 고정 설정: 12개월·3개월 제외 | 30.94% | -54.52% | 1.01 |
-| WF Rolling | 20.19% | -64.55% | 0.70 |
-| WF Expanding | 21.94% | -58.86% | 0.74 |
-| KOSPI200 | 8.77% | -41.05% | 0.41 |
+| 고정 설정: 12개월·3개월 제외 | 33.56% | -52.26% | 1.08 |
+| WF Rolling | 22.03% | -63.50% | 0.75 |
+| WF Expanding | 24.01% | -57.64% | 0.80 |
+| KOSPI200 TR | 11.19% | -38.20% | 0.52 |
 
 ### 1.4 성과 요인 분석
 
