@@ -887,11 +887,46 @@ def _fetch_stock_dividends(
     return frame
 
 
+STOCK_DIVIDEND_RETENTION_RULE = (
+    "an earlier row is kept when the fetched history has no row with its "
+    "isinCd, dvdnBasDt and stckDvdnRcd (DATA-026)"
+)
+
+
+def _merge_stock_dividends(
+    existing: pd.DataFrame, fetched: pd.DataFrame
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """The fetched history plus the earlier rows it no longer has (DATA-026).
+
+    data.go.kr drops the history of securities that left the market, so replacing the
+    file erased delisted companies' dividends. Rows the source corrected keep only the
+    fetched version: a row whose payment date was filled in later shares isinCd,
+    dvdnBasDt and stckDvdnRcd with its earlier version.
+    """
+    if existing.empty:
+        return fetched, {"retained_rows": 0, "retained_securities": 0}
+    existing = _normalize_stock_dividends(existing.copy())
+    keys = STOCK_DIVIDEND_REQUIRED_KEY_COLUMNS
+    fetched_keys = pd.MultiIndex.from_frame(fetched[keys])
+    retained = existing[~pd.MultiIndex.from_frame(existing[keys]).isin(fetched_keys)]
+    merged = _normalize_stock_dividends(pd.concat([fetched, retained], ignore_index=True))
+    duplicates = int(merged.duplicated(STOCK_DIVIDEND_KEY_COLUMNS, keep=False).sum())
+    if duplicates:
+        raise ValueError(
+            f"Merged stock-dividend history contains duplicate primary keys: {duplicates}"
+        )
+    return merged, {
+        "retained_rows": len(retained.index),
+        "retained_securities": int(retained["isinCd"].nunique()),
+    }
+
+
 def _update_stock_dividend_report(
     *,
     raw_dir: Path,
     stats: dict[str, object],
     request_count: int,
+    retention: dict[str, int] | None = None,
 ) -> None:
     report_path = raw_dir / REPORT_FILE
     if report_path.exists():
@@ -905,6 +940,11 @@ def _update_stock_dividend_report(
         "availability_basis": "cash payment date",
         "source": DATA_GO_STOCK_DIVIDEND_URL,
     }
+    if retention is not None:
+        report["stock_dividends"]["retained_from_earlier"] = {
+            **retention,
+            "rule": STOCK_DIVIDEND_RETENTION_RULE,
+        }
     outputs = report.setdefault("outputs", {})
     outputs["stock_dividends"] = str(raw_dir / STOCK_DIVIDEND_FILE)
     _atomic_write_json(report, report_path)
@@ -2121,18 +2161,20 @@ def main() -> int:
             f"{args.data_go_max_requests_per_minute:g}/minute, "
             f"{args.data_go_max_requests_per_run}/run"
         )
-        stock_dividends = _fetch_stock_dividends(
-            client=data_go_client,
-            data_key=data_key,
-        )
         stock_dividend_path = raw_dir / STOCK_DIVIDEND_FILE
+        stock_dividends, dividend_retention = _merge_stock_dividends(
+            _read_existing(stock_dividend_path),
+            _fetch_stock_dividends(client=data_go_client, data_key=data_key),
+        )
         _atomic_write_parquet(stock_dividends, stock_dividend_path)
         stock_dividend_stats = _stock_dividend_stats(stock_dividends)
         _update_stock_dividend_report(
             raw_dir=raw_dir,
             stats=stock_dividend_stats,
             request_count=data_go_client.request_count,
+            retention=dividend_retention,
         )
+        print("stock_dividends retained from earlier:", dividend_retention)
         print(f"saved: {stock_dividend_path} rows={len(stock_dividends)}")
         print(f"saved: {raw_dir / REPORT_FILE}")
         print("stock_dividends:", stock_dividend_stats)
@@ -2201,11 +2243,12 @@ def main() -> int:
     stock_dividends = _read_existing(raw_dir / STOCK_DIVIDEND_FILE)
     stock_dividend_stats: dict[str, object] | None = None
     stock_dividend_request_count = 0
+    dividend_retention: dict[str, int] | None = None
     if args.include_dividends:
         request_count_before = data_go_client.request_count
-        stock_dividends = _fetch_stock_dividends(
-            client=data_go_client,
-            data_key=data_key,
+        stock_dividends, dividend_retention = _merge_stock_dividends(
+            stock_dividends,
+            _fetch_stock_dividends(client=data_go_client, data_key=data_key),
         )
         stock_dividend_request_count = (
             data_go_client.request_count - request_count_before
@@ -2394,6 +2437,7 @@ def main() -> int:
             raw_dir=raw_dir,
             stats=stock_dividend_stats,
             request_count=stock_dividend_request_count,
+            retention=dividend_retention,
         )
     if xbrl_stats is not None:
         _update_xbrl_report(

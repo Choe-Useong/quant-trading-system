@@ -75,6 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Lag in sampled rows for the feature-rank autocorrelation")
     parser.add_argument("--save-ic-series", action="store_true",
                         help="Write the per-timestamp IC and quantile spread series to feature_ic_series.parquet")
+    parser.add_argument("--end-timestamp", default="",
+                        help="Optional last bar (inclusive). Later bars are dropped before labels are built, "
+                             "so labels that need a later price are missing")
     return parser
 
 
@@ -277,6 +280,21 @@ def sample_step_bars(positions: np.ndarray) -> int:
     return max(1, int(np.median(np.diff(positions))))
 
 
+def cut_at_end(frame: pd.DataFrame, end_timestamp: str) -> pd.DataFrame:
+    """Rows at or before end_timestamp; an empty value keeps every row.
+
+    Cutting the price frames before labels are built leaves labels that need a later
+    price missing, so nothing after the cutoff reaches the output.
+    """
+    if not end_timestamp:
+        return frame
+    end = pd.Timestamp(end_timestamp)
+    index = pd.DatetimeIndex(frame.index)
+    if (index.tz is None) != (end.tz is None):
+        raise ValueError("--end-timestamp and the cache index must both have a timezone or both have none")
+    return frame.loc[index <= end]
+
+
 def forward_label_frame(price_frame: pd.DataFrame, open_frame: pd.DataFrame | None, horizon: int,
                         label_start: str) -> pd.DataFrame:
     """close: price[t+h] / price[t] - 1. next_open: open[t+1+h] / open[t+1] - 1 (enter after the signal bar)."""
@@ -419,7 +437,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     price_frame = read_price(args.price_column)
     if price_frame.empty:
         raise SystemExit(f"price frame is empty: {args.price_column}")
-    price_frame = price_frame.sort_index().sort_index(axis=1)
+    price_frame = cut_at_end(price_frame.sort_index().sort_index(axis=1), args.end_timestamp)
+    if price_frame.empty:
+        raise SystemExit(f"no rows at or before --end-timestamp {args.end_timestamp}")
     open_frame = None
     if args.label_start == "next_open":
         open_frame = read_price(args.open_column)
@@ -612,6 +632,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "markets": int(price_frame.shape[1]),
         "start_timestamp": str(price_frame.index.min()) if len(price_frame.index) else "",
         "end_timestamp": str(price_frame.index.max()) if len(price_frame.index) else "",
+        "end_cutoff": str(args.end_timestamp),
         "base_eligible_rows": int(base_eligible.fillna(False).astype(bool).sum().sum()),
         "selected_rows": int(selected.fillna(False).astype(bool).sum().sum()),
         "label_start": args.label_start,

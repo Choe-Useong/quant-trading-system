@@ -3021,7 +3021,8 @@ py scripts/kr_stocks/build_kr_stock_source_cache.py --close-source krx --include
 
 - 원천: `data/kr_stocks/raw/fundamental_stock_dividends.parquet`(금융위 주식배당정보, `update_kr_stock_fundamentals.py --dividends-only`)와
   `data/kr_stocks/raw/krx_isin_map.parquet`(KRX 상장·상장폐지 종목 검색 목록의 ISIN→단축코드, `build_kr_stock_raw_cache.py --krx-isin-map-only`).
-  둘 다 없으면 오류로 멈춘다. 배당 원천은 전체를 다시 받는 방식이고, 상장폐지된 종목의 과거 행이 빠지기도 하므로 갱신 전 파일을 백업한다.
+  둘 다 없으면 오류로 멈춘다. 배당 원천은 전체를 다시 받지만 data.go.kr이 상장폐지된 종목의 과거 행을 빼고 주므로, 새 자료에
+  같은 `isinCd`·`dvdnBasDt`·`stckDvdnRcd` 행이 없는 기존 행은 남긴다(DATA-026, 보고서 `stock_dividends.retained_from_earlier`).
 - 대상 행: 현금배당(`02`)과 동시배당(`03`)의 `stckGenrDvdnAmt`(주당 현금배당, 원)가 0보다 큰 행. 금액 0 행은 적용하지 않는다.
   최근 기준일의 0은 아직 정해지지 않은 배당인 경우가 많으므로, 캐시 끝 120일 이내 0 행 수를 `zero_amount_recent_rows`로 남긴다.
 - 종목 연결: KRX ISIN 목록을 먼저 쓰고, 목록에 없는 보통주(`scrsItmsKcd` 0101)는 ISIN 본체(`KR7` 뒤 6자리)를 쓴다.
