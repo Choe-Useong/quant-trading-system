@@ -503,7 +503,31 @@ def main() -> int:
         print(f"notification_error={type(exc).__name__}: {exc}", file=sys.stderr)
         return 0
     print(f"notification_sent={result.sent} reason={result.reason}")
+    if result.sent:
+        _send_error_explanation(args)
     return 0
+
+
+def _send_error_explanation(args: argparse.Namespace) -> None:
+    """Second message for a failed live run whose error no rule above knows (ops_assistant_v2 config)."""
+    if args.exit_code == 0 or str(args.mode).lower() == "preview":
+        return
+    try:
+        lines = _run_log_lines(args.log_file, args.run_ts, args.log_lines)
+        error = _last_error(lines)
+        profile_json = _profile_path(args.runner, _resolve_path(args.profile_json))
+        if _explain_error(error, _auto_state_phase_word(_run_dir(args.runner, profile_json, args.mode)))[1] != "실행 실패":
+            return
+        from live_common.llm_client import explain_error_message
+
+        message, reason = explain_error_message(_system_name(args.system_label), "실행", error, lines)
+        if message is None:
+            print(f"error_explain_sent=False reason={reason}")
+            return
+        result = send_notification(message)
+        print(f"error_explain_sent={result.sent} reason={result.reason}")
+    except Exception as exc:  # noqa: BLE001 - the explanation is optional; it never changes the exit code
+        print(f"error_explain_error={type(exc).__name__}", file=sys.stderr)
 
 
 if __name__ == "__main__":
