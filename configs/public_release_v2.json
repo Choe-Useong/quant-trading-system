@@ -63,6 +63,8 @@
     "live/manage_live_scheduler_v2.cmd",
     "live/manage_live_scheduler_v2.ps1",
     "live/performance/__init__.py",
+    "live/run_morning_brief.cmd",
+    "configs/live/ops_assistant_v2.json",
     "live_common/__init__.py",
     "live_common/env.py",
     "live_common/kis_base.py",
@@ -179,8 +181,6 @@
     "live/performance/snapshot_account.py",
     "live/run_live_job_v2.cmd",
     "live/run_live_job_v2.py",
-    "live/run_morning_brief.cmd",
-    "configs/live/ops_assistant_v2.json",
     "kr_stock_live/configs/active_profile.example.json",
     "us_stock_live/configs/active_profile.example.json"
   ],
