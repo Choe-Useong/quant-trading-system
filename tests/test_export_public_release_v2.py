@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import tempfile
@@ -215,6 +216,24 @@ class PublicReleaseV2Test(unittest.TestCase):
 
             with self.assertRaises(ReleaseSafetyError):
                 build_plan(source, public, self._manifest())
+
+
+class PublicListTest(unittest.TestCase):
+    def test_modules_imported_by_public_files_are_public_too(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        include = set(load_manifest(root / "configs/public_release_v2.json").include)
+        missing = set()
+        for name in (item for item in include if item.endswith(".py") and (root / item).is_file()):
+            for node in ast.parse((root / name).read_text(encoding="utf-8-sig")).body:
+                if isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    modules = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+                else:
+                    continue
+                paths = {module.replace(".", "/") + ".py" for module in modules}
+                missing |= {path for path in paths if (root / path).is_file() and path not in include}
+        self.assertEqual(missing, set())
 
 
 if __name__ == "__main__":

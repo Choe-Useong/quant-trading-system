@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import csv
+import ctypes
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Iterable
@@ -32,6 +34,52 @@ def replace_file(source: Path | str, target: Path | str, *, attempts: int = 6, f
                 raise
             time.sleep(delay)
             delay *= 2
+
+RESEARCH_MEMORY_LIMIT_GB = 12.0
+
+
+def limit_research_memory() -> float | None:
+    """Cap this process's memory on Windows and return the cap in GB.
+
+    Research and the live jobs share one PC. Without a cap a large backtest can
+    use up all system memory, and then any program may fail, live ones too.
+    With it the backtest alone stops with a MemoryError. Set
+    RESEARCH_MEMORY_LIMIT_GB to change the cap for one run; 0 turns it off.
+    """
+    limit = float(os.environ.get("RESEARCH_MEMORY_LIMIT_GB") or RESEARCH_MEMORY_LIMIT_GB)
+    if sys.platform != "win32" or limit <= 0:
+        return None
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("Basic", BasicLimits), ("IoCounters", ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    limits = ExtendedLimits()
+    limits.Basic.LimitFlags = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    limits.ProcessMemoryLimit = int(limit * 1024 ** 3)
+    # The handle stays open: the job must live as long as the process.
+    job = kernel.CreateJobObjectW(None, None)
+    if not (job and kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess())):
+        print(f"[memory] no limit set (Windows error {ctypes.get_last_error()})", file=sys.stderr)
+        return None
+    return limit
+
+
 MARKET_COLUMNS = ["market", "korean_name", "english_name", "market_warning"]
 CANDLE_COLUMNS = [
     "market",

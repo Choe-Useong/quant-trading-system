@@ -18,6 +18,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from lib.storage import replace_file
 from live_common.notify import send_notification
 from live_common.notify_live_result import _last_error, _log_segment, _short_error, _system_name
 
@@ -25,11 +26,13 @@ TASK_NAMES = {
     "cache_update": "데이터 갱신",
     "futures_paper": "페이퍼 계좌·데이터 갱신",
     "futures_demo": "데모 주문",
+    "futures_live": "실계좌 주문",
 }
 
 # (pattern in the error line, title, explanation, action) for errors the futures step raises.
 KNOWN_ERRORS = [
     ("STOP file present", "수동 정지 중", "STOP 파일이 있어 실행하지 않았습니다.", "재개하려면 STOP 파일 삭제"),
+    ("not marked as the live folder", "주문이 허용되지 않은 폴더", "실거래 폴더 표시(data/live_folder.json)가 없거나 맞지 않아 주문하지 않았습니다.", "실거래 폴더라면 표시 파일 확인"),
     ("is not the current bar", "데이터가 최신이 아님", "라이브 캐시가 현재 시각 봉까지 갱신되지 않아 주문하지 않았습니다.\n페이퍼 실행(데이터 갱신)이 실패했거나 늦었을 수 있습니다.", "계속되면 페이퍼 로그 확인"),
     ("was already processed", "같은 봉 중복 실행", "이미 처리한 봉이라 건너뛰었습니다.", "없음"),
     ("hedge position mode", "계좌 모드 오류", "계좌가 헤지 모드입니다. 단방향 모드에서만 실행합니다.", "바이낸스에서 단방향 모드로 변경"),
@@ -72,6 +75,29 @@ def _when(args: argparse.Namespace) -> str:
     return moment.strftime("%m/%d %H:%M")
 
 
+# Printed by us_stock_live/data/update_cache.py: days left out of the signal cache, then its last remaining day.
+DROPPED_DAY_RE = re.compile(r"^signal_completeness_check=drop date=(\d{4}-\d{2}-\d{2})\b")
+LATEST_DAY_RE = re.compile(r"^signal_completeness_check=updated .*\blatest=(\d{4}-\d{2}-\d{2})\b")
+
+
+def _dropped_days(lines: list[str]) -> tuple[list[str], str]:
+    dropped = [match.group(1) for line in lines if (match := DROPPED_DAY_RE.match(line))]
+    latest = [match.group(1) for line in lines if (match := LATEST_DAY_RE.match(line))]
+    return dropped, latest[-1] if latest else ""
+
+
+def _dropped_days_message(system: str, task: str, when: str, dropped: list[str], latest: str) -> str:
+    days = ", ".join(f"{day[5:7]}/{day[8:]}" for day in dropped)
+    lines = [f"⚠️ {system} · {task} 완료, {days} 자료 빠짐"]
+    if when:
+        lines.append(when)
+    lines.extend(["", "가격이 비어 있는 종목이 있어 그날 자료를 뺐습니다."])
+    if latest and max(dropped) > latest:
+        lines.append(f"다음 주문은 {latest[5:7]}/{latest[8:]}까지의 자료로 계산합니다.")
+    lines.extend(["", "할 일  다음 갱신에도 빠져 있으면 확인"])
+    return "\n".join(lines)
+
+
 def _ignored_codes(text: str) -> set[int]:
     return {int(part) for part in text.split(",") if part.strip().lstrip("-").isdigit()}
 
@@ -93,7 +119,7 @@ def _write_state(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    temp.replace(path)
+    replace_file(temp, path)
 
 
 def _failure_message(args: argparse.Namespace, error: str) -> str:
@@ -137,6 +163,13 @@ def build_message(args: argparse.Namespace) -> str | None:
             return f"✅ {system} · {task} 정상 복구" + (f" ({when}, {since}부터 실패)" if since else f" ({when})")
         if args.only_on_failure:
             return None
+        if args.task_label == "cache_update" and args.exit_code == 0 and args.run_ts:
+            marker = args.log_marker or f"[{args.run_ts}]"
+            lines = _log_segment(args.log_file, marker, args.log_lines)
+            # Without this run's marker the segment holds older runs, whose dropped days are not today's.
+            dropped, latest = _dropped_days(lines) if lines and lines[0].startswith(marker) else ([], "")
+            if dropped:
+                return _dropped_days_message(system, task, when, dropped, latest)
         headline = f"✅ {system} · {task} 완료"
         return f"{headline} ({when})" if when else headline
 

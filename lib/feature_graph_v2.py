@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import MutableMapping
+from collections import Counter, OrderedDict
+from collections.abc import Collection, MutableMapping
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Sequence
@@ -495,13 +495,19 @@ def select_feature_input_frames(
     Keep references here. The graph owns its working copies, and callers keep
     the full shared dictionary for downstream universe/weight calculations.
     """
+    required = feature_input_names(feature_specs)
+    return {name: frame for name, frame in available_frames.items() if name in required}
+
+
+def feature_input_names(feature_specs: Sequence[FeatureSpec]) -> set[str]:
+    """Every column or feature name these specs read directly."""
     from lib.features_v2 import SUPPORTED_SOURCE_COLUMNS
 
     required, _ = _required_source_columns(feature_specs, SUPPORTED_SOURCE_COLUMNS)
     required = set(required or {"trade_price"})
     for spec in feature_specs:
         required.update(_spec_dependencies(spec, SUPPORTED_SOURCE_COLUMNS, include_source_columns=True))
-    return {name: frame for name, frame in available_frames.items() if name in required}
+    return required
 
 
 def _feature_spec_signature(spec: FeatureSpec) -> tuple[Any, ...]:
@@ -568,7 +574,15 @@ def build_feature_frames_from_cache_graph(
     frame_cache: MutableMapping[tuple[Any, ...], pd.DataFrame] | None = None,
     frame_cache_namespace: tuple[Any, ...] | None = None,
     data_usage_starts: dict | None = None,
+    keep: Collection[str] | None = None,
 ) -> dict[str, pd.DataFrame]:
+    """Evaluate the feature graph.
+
+    keep=None returns every input and feature. With names, a frame outside keep
+    is dropped as soon as its last consumer is built, so a long chain of
+    intermediates never sits in memory together. The first input (callers read
+    the common index and columns from it) and the eligibility mask always stay.
+    """
     from lib import features_v2 as ops
 
     required_source_columns, uses_market_source = _required_source_columns(feature_specs, ops.SUPPORTED_SOURCE_COLUMNS)
@@ -607,6 +621,12 @@ def build_feature_frames_from_cache_graph(
         output_columns = primary_frame.columns if max_markets is None else primary_frame.columns[:max_markets]
     source_columns = primary_frame.columns if max_markets is None else primary_frame.columns[:max_markets]
     output_index = primary_frame.index
+    # Numeric transform outputs are float64 on the declared output grid.
+    # Oversized frames cannot enter the bounded cache; avoid hashing every
+    # large ancestor merely to construct a key that will never be retained.
+    uses_frame_cache = frame_cache is not None and not (
+        isinstance(frame_cache, FeatureFrameCache)
+        and len(output_index) * len(output_columns) * 8 > frame_cache.max_bytes)
     usage = cache_data_usage_mask(cache_dir, output_index, primary_frame.columns.union(output_columns),
                                  data_usage_starts=data_usage_starts)
 
@@ -620,11 +640,16 @@ def build_feature_frames_from_cache_graph(
         # One owned copy, either from where() or copy(). Never mutate caller data.
         return aligned.copy() if usage is None else coverage(aligned)
 
-    for name, frame in raw_source_frames.items():
+    del primary_frame
+    first_input = next(iter(raw_source_frames))
+    for name in list(raw_source_frames):
+        # Without caller-owned sources this drops the raw copy one by one.
+        frame = raw_source_frames.pop(name)
         frame_columns = source_columns
         if uses_market_source:
             frame_columns = source_columns.union(frame.columns)
         frames[name] = prepare_input(frame, frame_columns)
+        del frame
     for name, frame in extra_frames.items():
         frames[name] = prepare_input(frame, output_columns)
 
@@ -638,7 +663,13 @@ def build_feature_frames_from_cache_graph(
         specs_by_name[column_name] = spec
 
     evaluating: set[str] = set()
+    finished: set[str] = set()
     input_names = set(frames)
+    inputs_by_spec = {
+        name: set(_spec_dependencies(spec, ops.SUPPORTED_SOURCE_COLUMNS, include_source_columns=True))
+        for name, spec in specs_by_name.items()
+    }
+    pending_uses = Counter(name for names in inputs_by_spec.values() for name in names)
     covered_names = set(frames)
     signatures: dict[str, bytes] = {}
     signing: set[str] = set()
@@ -679,14 +710,27 @@ def build_feature_frames_from_cache_graph(
         if usage is not None:
             cache_context += (usage.attrs["data_usage_signature"],)
 
-    def _ensure_frame(name: str) -> pd.DataFrame:
+    def _release(name: str) -> None:
+        if (keep is None or name in keep or name == first_input or pending_uses[name] > 0
+                or name not in frames or (name in specs_by_name and name not in finished)):
+            return
+        if uses_frame_cache and name in input_names:
+            _signature(name)  # Later cache keys still need this input's content.
+        del frames[name]
+
+    def _ensure_frame(name: str) -> None:
         # Mask every dependency, including negated conditions, before another
         # stateful feature can consume it and enter during excluded history.
         frame = _evaluate_frame(name)
         if name not in covered_names:
             frames[name] = coverage(frame)
             covered_names.add(name)
-        return frames[name]
+        if name in specs_by_name and name not in finished:
+            finished.add(name)
+            pending_uses.subtract(inputs_by_spec[name])
+            for used in inputs_by_spec[name]:
+                _release(used)
+            _release(name)
 
     def _evaluate_frame(name: str) -> pd.DataFrame:
         if name in frames:
@@ -697,12 +741,7 @@ def build_feature_frames_from_cache_graph(
         cache_key = None
         # Keep the budget for transforms (EMA, rolling statistics, ratios, ...),
         # rather than filling it with inexpensive Boolean and holding outputs.
-        # Numeric transform outputs are float64 on the declared output grid.
-        # Oversized frames cannot enter the bounded cache; avoid hashing every
-        # large ancestor merely to construct a key that will never be retained.
-        oversized = isinstance(frame_cache, FeatureFrameCache) and (
-            len(output_index) * len(output_columns) * 8 > frame_cache.max_bytes)
-        if frame_cache is not None and spec.steps and not oversized:
+        if uses_frame_cache and spec.steps:
             cache_key = (
                 frame_cache_namespace or (),
                 cache_context,
@@ -818,8 +857,9 @@ def build_feature_frames_from_cache_graph(
             evaluating.remove(name)
 
     try:
-        for spec in feature_specs:
-            _ensure_frame(spec.resolved_column_name())
+        for name in specs_by_name:
+            if name not in finished:
+                _ensure_frame(name)
 
         if usage is not None:
             frames[CACHE_ELIGIBILITY_FRAME] = usage
@@ -828,4 +868,4 @@ def build_feature_frames_from_cache_graph(
         # Recursive local functions form reference cycles through their closure
         # cells. Break them explicitly so discarded NumPy buffers are released
         # now, rather than waiting for Python's object-count-based cyclic GC.
-        del _ensure_frame, _evaluate_frame, _signature
+        del _ensure_frame, _evaluate_frame, _release, _signature

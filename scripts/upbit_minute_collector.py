@@ -43,7 +43,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--candles",
         type=int,
         default=None,
-        help="Maximum number of minute candles per market; omit to collect as far back as possible",
+        help="Maximum number of minute candles per market; omit to collect as far back as possible. "
+        "With --merge-existing it also trims the merged file to the latest N rows unless --keep-history",
     )
     parser.add_argument(
         "--batch-size",
@@ -82,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--merge-existing",
         action="store_true",
         help="Merge downloaded rows with existing CSV rows by date_utc instead of overwriting",
+    )
+    parser.add_argument(
+        "--keep-history",
+        action="store_true",
+        help="With --merge-existing, keep all existing rows (--candles only caps the download)",
     )
     parser.add_argument(
         "--drop-incomplete",
@@ -213,7 +219,7 @@ def main() -> int:
             if args.drop_incomplete:
                 candles, dropped_incomplete = _drop_incomplete_rows(candles, args.unit)
             if args.merge_existing:
-                candles, new_rows = _merge_rows(existing_rows, candles, args.candles)
+                candles, new_rows = _merge_rows(existing_rows, candles, None if args.keep_history else args.candles)
             else:
                 new_rows = len(candles)
             row_count = write_candles_csv(output_path, candles)

@@ -12,33 +12,23 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from lib.candidate_targets_v2 import (
+    _read_warning_frame,
+    _render_backtest_payload,
+    _render_value,
+    _resolve_output_feature_markets,
+    _resolve_required_feature_markets,
+    build_target_request_frame_v2,
+)
 from lib.dataframes import read_wide_frames_from_cache
-from lib.feature_graph_v2 import (
-    referenced_markets_for_feature_specs,
-    required_source_columns_for_feature_specs,
-)
+from lib.feature_graph_v2 import required_source_columns_for_feature_specs
 from lib.features_v2 import SUPPORTED_SOURCE_COLUMNS, build_feature_frames_from_cache
-from lib.spec_io import (
-    load_feature_specs_from_payload,
-    load_universe_spec_from_payload,
-    load_weight_spec_from_payload,
-)
-from lib.universe_v2 import build_universe_mask_v2
-from lib.weights_v2 import build_weight_frame_v2
+from lib.spec_io import load_feature_specs_from_payload, load_universe_spec_from_payload
 
 
-def _render_value(template: Any, context: dict[str, Any]) -> Any:
-    if isinstance(template, dict):
-        return {key: _render_value(value, context) for key, value in template.items()}
-    if isinstance(template, list):
-        return [_render_value(value, context) for value in template]
-    if isinstance(template, str):
-        if template.startswith("{") and template.endswith("}") and template.count("{") == 1 and template.count("}") == 1:
-            key = template[1:-1]
-            if key in context:
-                return context[key]
-        return template.format(**context)
-    return template
+# Ignoring one of these would trade something other than the backtested strategy.
+UNSUPPORTED_CONFIG_KEYS = (
+    "preselection", "market_scores_spec_json", "market_scores_spec_template", "weight_market_scores_spec_template")
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -81,22 +71,6 @@ def live_target_extension_options(strategy: dict[str, Any]) -> dict[str, Any]:
         "extension_max_stale_days": int(strategy.get("live_extend_max_stale_days", 7)),
         "extension_weekdays_only": _coerce_bool(strategy.get("live_extend_weekdays_only"), default=True),
     }
-
-
-def _resolve_required_feature_markets(feature_specs, universe_payload: dict[str, Any]) -> list[str] | None:
-    universe_spec = load_universe_spec_from_payload(universe_payload)
-    explicit_markets = {str(market).upper() for market in universe_spec.allowed_markets}
-    referenced_markets = referenced_markets_for_feature_specs(feature_specs)
-    if explicit_markets:
-        return sorted(explicit_markets | referenced_markets)
-    return None
-
-
-def _resolve_output_feature_markets(universe_payload: dict[str, Any]) -> list[str] | None:
-    universe_spec = load_universe_spec_from_payload(universe_payload)
-    if not universe_spec.allowed_markets:
-        return None
-    return sorted(str(market).upper() for market in universe_spec.allowed_markets)
 
 
 def _extension_target_timestamp(as_of: str) -> pd.Timestamp:
@@ -214,6 +188,9 @@ def build_latest_target_weights(
     extension_weekdays_only: bool = True,
 ) -> dict[str, Any]:
     config = _read_json(config_json)
+    unsupported = [key for key in UNSUPPORTED_CONFIG_KEYS if config.get(key) is not None]
+    if unsupported:
+        raise ValueError(f"Live stock targets do not support {', '.join(unsupported)}: {config_json}")
     run_name = config["run_name_template"].format(**context)
     context = {**context, "run_name": run_name}
 
@@ -222,8 +199,6 @@ def build_latest_target_weights(
     weight_payload = _render_value(config["weight_spec_template"], context)
 
     feature_specs = load_feature_specs_from_payload(feature_payload)
-    load_universe_spec_from_payload(universe_payload)
-    weight_spec = load_weight_spec_from_payload(weight_payload)
 
     source_cache_dir = source_cache_dir_override or _resolve_path(str(config["source_cache_dir"]))
     required_markets = _resolve_required_feature_markets(feature_specs, universe_payload)
@@ -256,8 +231,18 @@ def build_latest_target_weights(
         tail_rows=feature_tail_rows,
         source_frames=source_frames,
     )
-    universe_result = build_universe_mask_v2(feature_frames, pd.DataFrame(), load_universe_spec_from_payload(universe_payload))
-    sparse_weights = build_weight_frame_v2(universe_result.selection_mask, weight_spec, feature_frames)
+    warning_frame = pd.DataFrame()
+    if load_universe_spec_from_payload(universe_payload).exclude_warnings:
+        warning_frame = _read_warning_frame(source_cache_dir, market_columns=required_markets, require_warning=True)
+        # A day added above has no warning row yet, so it keeps the last known state.
+        warning_frame = warning_frame.reindex(next(iter(feature_frames.values())).index, method="ffill")
+    # A live profile leaves out grid values that only set costs, so the backtest settings take the grid's first
+    # value for them. Features, universe and weights above are rendered from the profile alone and fail if one is missing.
+    backtest_context = {**{key: values[0] for key, values in config.get("grid", {}).items()}, **context}
+    # The same builder as the backtest: selection, weights and rebalance rules cannot differ from research.
+    sparse_weights, _ = build_target_request_frame_v2(
+        source_cache_dir, feature_frames, warning_frame, universe_payload, weight_payload,
+        _render_backtest_payload(config, backtest_context))
     target_timestamp, target_row = _latest_row_at_or_before(sparse_weights, as_of)
 
     weights = []

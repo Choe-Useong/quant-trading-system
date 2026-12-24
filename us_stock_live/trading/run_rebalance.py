@@ -13,6 +13,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from live_common.stock_runner import _try_last_json
 from us_stock_live.strategy.target_weights import DEFAULT_PROFILE_JSON, _resolve_path
 from us_stock_live.trading.state import read_json, state_path_for_profile, write_json
 
@@ -90,20 +91,6 @@ def _run(command: list[str], *, allow_exit_2: bool = False) -> int:
             print(result.stderr.strip(), file=sys.stderr)
     result.check_returncode()
     return result.returncode
-
-
-def _try_last_json(text: str) -> dict[str, Any] | None:
-    text = text.strip()
-    if not text:
-        return None
-    for index, char in enumerate(text):
-        if char != "{":
-            continue
-        try:
-            return json.loads(text[index:])
-        except json.JSONDecodeError:
-            continue
-    return None
 
 
 def _print_command_summary(result: subprocess.CompletedProcess[str]) -> None:

@@ -21,6 +21,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from scripts.research.analyze_cross_section_features_v2 import _read_warning_frame, _resolve_output_markets
 from lib.dataframes import read_wide_frame_from_cache
 from lib.feature_graph_v2 import referenced_markets_for_feature_specs
 from lib.features_v2 import build_feature_frames_from_cache
@@ -36,6 +37,7 @@ from scripts.research.analyze_cross_section_features_v2 import (
     sample_positions,
     sample_step_bars,
 )
+from lib.storage import limit_research_memory
 
 LABEL_RANK_SCOPES = ("all", "base", "selected")
 LABEL_FORMULAS = {
@@ -120,47 +122,6 @@ def _parse_horizons(value: str) -> list[int]:
     if not horizons:
         raise ValueError("at least one forward horizon is required")
     return sorted(dict.fromkeys(horizons))
-
-
-def _read_warning_frame(
-    source_cache_dir: Path,
-    *,
-    market_columns: Sequence[str] | None,
-    max_markets: int | None,
-    require_warning: bool,
-) -> pd.DataFrame:
-    path = source_cache_dir / "market_warning.parquet"
-    if not path.exists():
-        if require_warning:
-            raise FileNotFoundError(f"market_warning.parquet is required by universe spec: {path}")
-        return pd.DataFrame()
-    requested_columns = None
-    if market_columns is not None:
-        requested_columns = sorted({str(column).upper() for column in market_columns})
-    try:
-        frame = pd.read_parquet(path, columns=requested_columns)
-    except Exception:
-        frame = pd.read_parquet(path)
-        if requested_columns is not None:
-            frame = frame.reindex(columns=requested_columns)
-    frame.index = pd.to_datetime(frame.index, utc=False)
-    frame = frame.sort_index().sort_index(axis=1)
-    if requested_columns is not None:
-        frame = frame.reindex(columns=requested_columns)
-    elif max_markets is not None:
-        frame = frame.reindex(columns=sorted(frame.columns)[:max_markets])
-    return frame
-
-
-def _resolve_output_markets(
-    explicit_markets: list[str] | None,
-    universe_spec,
-) -> list[str] | None:
-    if explicit_markets is not None:
-        return explicit_markets
-    if universe_spec is not None and universe_spec.allowed_markets:
-        return sorted(str(market).upper() for market in universe_spec.allowed_markets)
-    return None
 
 
 def _resolve_required_markets(
@@ -421,4 +382,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    limit_research_memory()
     raise SystemExit(main())

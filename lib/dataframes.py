@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from functools import lru_cache
 import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 
 CSV_ENCODING = "utf-8-sig"
@@ -264,6 +265,11 @@ def build_wide_frame_from_candle_dir(
     return frames[value_column]
 
 
+def release_read_buffers() -> None:
+    """Give the parquet reader's idle buffers back: after large tables it keeps up to a gigabyte otherwise."""
+    pa.default_memory_pool().release_unused()
+
+
 def read_wide_frame_from_cache(
     cache_dir: Path,
     value_column: str,
@@ -290,6 +296,7 @@ def read_wide_frame_from_cache(
         frame = frame.reindex(columns=sorted(frame.columns)[:max_markets])
     if tail_rows is not None and len(frame) > tail_rows:
         frame = frame.iloc[-tail_rows:].copy()
+    release_read_buffers()
     return frame
 
 
@@ -511,3 +518,26 @@ def compute_market_rolling_sum_frame(
         frame,
         lambda series: series.rolling(window, min_periods=window).sum(),
     )
+
+
+def age_days_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Days since each column's first value, on the rows that have a value."""
+    index = pd.to_datetime(frame.index, utc=False)
+    result = pd.DataFrame(np.nan, index=frame.index, columns=frame.columns, dtype=float)
+    for column in frame.columns:
+        valid_mask = frame[column].notna()
+        if not bool(valid_mask.any()):
+            continue
+        first_valid = pd.Timestamp(index[valid_mask.to_numpy()].min())
+        age_days = (index - first_valid).total_seconds() / 86400.0
+        result[column] = pd.Series(age_days, index=frame.index).where(valid_mask)
+    return result
+
+
+def write_wide_frame(path: Path, frame: pd.DataFrame) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    output = frame.copy()
+    output.index = pd.to_datetime(output.index, utc=False)
+    output = output.sort_index().sort_index(axis=1)
+    output = output.reset_index(names="date_utc")
+    output.to_parquet(path, index=False)

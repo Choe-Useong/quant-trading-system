@@ -28,11 +28,13 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from lib.dataframes import compute_market_forward_return_frame, read_wide_frame_from_cache
+from lib.holdout_guard import refuse_holdout_rows
 from lib.feature_graph_v2 import _spec_dependencies, referenced_markets_for_feature_specs
 from lib.features_v2 import SUPPORTED_SOURCE_COLUMNS, build_feature_frames_from_cache
 from lib.spec_io import load_feature_specs, load_universe_spec
 from lib.universe_v2 import build_universe_mask_v2
 from scripts.research.analyze_time_series_features_v2 import by_adjust
+from lib.storage import limit_research_memory
 
 LABEL_STARTS = ("close", "next_open")
 
@@ -298,6 +300,7 @@ def cut_at_end(frame: pd.DataFrame, end_timestamp: str) -> pd.DataFrame:
 def forward_label_frame(price_frame: pd.DataFrame, open_frame: pd.DataFrame | None, horizon: int,
                         label_start: str) -> pd.DataFrame:
     """close: price[t+h] / price[t] - 1. next_open: open[t+1+h] / open[t+1] - 1 (enter after the signal bar)."""
+    refuse_holdout_rows(price_frame.index, price_frame.columns)
     if label_start == "close":
         return compute_market_forward_return_frame(price_frame, horizon)
     if label_start == "next_open":
@@ -667,4 +670,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    limit_research_memory()
     raise SystemExit(main())

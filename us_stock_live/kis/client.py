@@ -10,6 +10,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from live_common import live_folder
 from live_common.env import ENV_PATH, load_dotenv
 from live_common.kis_base import (
     KISBaseClient,
@@ -139,6 +140,7 @@ class KISClient(KISBaseClient):
         if exchange_code not in {"NASD", "NYSE", "AMEX"}:
             raise KISError("US overseas_order exchange_code must be NASD, NYSE, or AMEX")
 
+        live_folder.require_live_folder()
         if side == "buy":
             tr_id = "TTTT1002U" if self.is_live else "VTTT1002U"
             sell_type = ""

@@ -13,6 +13,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from live_common.snapshot_io import snapshot_paths
 from kr_stock_live.kis.client import KRKISClient, load_kr_kis_config
 from kr_stock_live.active_profile import resolve_profile_reference
 from live_common.snapshot_io import (
@@ -126,16 +127,6 @@ def _orderable_snapshot(client: KRKISClient, symbol: str) -> dict[str, Any]:
     return result
 
 
-def _snapshot_paths(out_dir: Path, profile_json: Path) -> dict[str, Path]:
-    out_dir = out_dir / profile_json.stem
-    return {
-        "summary_csv": out_dir / "account_equity_curve.csv",
-        "positions_csv": out_dir / "account_positions.csv",
-        "snapshots_jsonl": out_dir / "account_snapshots.jsonl",
-        "latest_json": out_dir / "latest_account_snapshot.json",
-    }
-
-
 def build_snapshot(
     *,
     profile_json: Path,
@@ -186,7 +177,7 @@ def build_snapshot(
         **orderable,
         "positions": positions,
     }
-    return snapshot, _snapshot_paths(out_dir, profile_json)
+    return snapshot, snapshot_paths(out_dir, profile_json)
 
 
 def save_snapshot(snapshot: dict[str, Any], paths: dict[str, Path]) -> None:

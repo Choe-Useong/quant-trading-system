@@ -17,7 +17,7 @@ from lib.backtest_engine_v2 import (
     resolve_backtest_artifact, run_backtest_v2, write_backtest_frame,
 )
 from lib.vectorbt_adapter import VectorBTSpec, run_portfolio_from_target_weights
-from scripts.run_cross_section_grid_v2 import _render_backtest_payload
+from lib.candidate_targets_v2 import _render_backtest_payload
 
 
 def write_futures_fixture(directory: Path, *, periods: int = 26, markets=None):

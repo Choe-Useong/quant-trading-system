@@ -7,6 +7,7 @@ import importlib
 import io
 import json
 import os
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,10 @@ import requests
 
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from lib.storage import replace_file  # noqa: E402
 DEFAULT_RAW_DIR = ROOT / "data" / "kr_etfs" / "raw"
 DEFAULT_MASTER_FILE = DEFAULT_RAW_DIR / "etf_master.parquet"
 DEFAULT_START = "2000-01-01"
@@ -357,7 +362,7 @@ def _atomic_write_parquet(frame: pd.DataFrame, path: Path, **kwargs: object) -> 
     try:
         frame.to_parquet(tmp_path, **kwargs)
         _validate_parquet_file(tmp_path)
-        tmp_path.replace(path)
+        replace_file(tmp_path, path)
     finally:
         if tmp_path.exists():
             tmp_path.unlink()

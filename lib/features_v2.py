@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import MutableMapping
+from collections.abc import Collection, MutableMapping
 import math
 from pathlib import Path
 from typing import Sequence
@@ -12,7 +12,7 @@ from hmmlearn import _hmmc
 from hmmlearn.hmm import GaussianHMM
 from sklearn.preprocessing import StandardScaler
 
-from lib.dataframes import read_wide_frames_from_cache
+from lib.dataframes import age_days_frame
 from lib.specs import FeatureSpec
 
 
@@ -156,19 +156,6 @@ def _wma_series(series: pd.Series, window: int) -> pd.Series:
     windows = np.lib.stride_tricks.sliding_window_view(values, window_shape=window)
     weighted = (windows * weights).sum(axis=1) / weight_sum
     result.loc[valid.index[window - 1 :]] = weighted
-    return result
-
-
-def _age_days_frame(frame: pd.DataFrame) -> pd.DataFrame:
-    index = pd.to_datetime(frame.index, utc=False)
-    result = pd.DataFrame(np.nan, index=frame.index, columns=frame.columns, dtype=float)
-    for column in frame.columns:
-        valid_mask = frame[column].notna()
-        if not bool(valid_mask.any()):
-            continue
-        first_valid = pd.Timestamp(index[valid_mask.to_numpy()].min())
-        age_days = (index - first_valid).total_seconds() / 86400.0
-        result[column] = pd.Series(age_days, index=frame.index).where(valid_mask)
     return result
 
 
@@ -1030,28 +1017,20 @@ def _corr_greedy_allowed_mask_for_period(
         return pd.Series(False, index=columns, dtype=bool)
 
     corr = returns.corr(min_periods=min_periods)
+    # NaN correlations compare as False, so markets without enough shared history never block each other.
+    too_similar = corr.to_numpy() >= threshold
+    amounts = liquidity.reindex(columns).to_numpy(dtype=float)
     order = sorted(
-        columns,
-        key=lambda column: (
-            -float(liquidity.get(column, -np.inf))
-            if pd.notna(liquidity.get(column, np.nan))
-            else np.inf,
-            str(column),
-        ),
+        range(len(columns)),
+        key=lambda position: (np.inf if np.isnan(amounts[position]) else -amounts[position], str(columns[position])),
     )
-    kept: list[str] = []
-    allowed = pd.Series(False, index=columns, dtype=bool)
-    for column in order:
-        if not kept:
-            kept.append(column)
-            allowed.loc[column] = True
-            continue
-        high_corr = corr.loc[column, kept].dropna().ge(threshold)
-        if bool(high_corr.any()):
-            continue
-        kept.append(column)
-        allowed.loc[column] = True
-    return allowed
+    blocked = np.zeros(len(columns), dtype=bool)
+    allowed = np.zeros(len(columns), dtype=bool)
+    for position in order:
+        if not blocked[position]:
+            allowed[position] = True
+            blocked |= too_similar[:, position]
+    return pd.Series(allowed, index=columns, dtype=bool)
 
 
 def _corr_greedy_filter_frame(
@@ -1945,7 +1924,7 @@ def _apply_transform(
             raise ValueError(f"Unknown reference frame for vwma: {reference}")
         return _vwma_frame(frame, available_frames[reference], int(params["window"]))
     if kind == "age_days":
-        return _age_days_frame(frame)
+        return age_days_frame(frame)
     if kind == "cross_rank":
         return _cross_rank_frame(frame, bool(params.get("descending", True)))
     if kind == "cross_percentile":
@@ -2110,6 +2089,7 @@ def build_feature_frames_from_cache(
     frame_cache: MutableMapping[tuple[Any, ...], pd.DataFrame] | None = None,
     frame_cache_namespace: tuple[Any, ...] | None = None,
     data_usage_starts: dict | None = None,
+    keep: Collection[str] | None = None,
 ) -> dict[str, pd.DataFrame]:
     from lib.feature_graph_v2 import build_feature_frames_from_cache_graph
 
@@ -2124,4 +2104,5 @@ def build_feature_frames_from_cache(
         frame_cache=frame_cache,
         frame_cache_namespace=frame_cache_namespace,
         data_usage_starts=data_usage_starts,
+        keep=keep,
     )

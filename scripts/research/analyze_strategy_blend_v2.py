@@ -20,7 +20,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from lib.backtest_engine_v2 import read_backtest_curve
 
-from scripts.run_vectorbt import (  # noqa: E402
+from lib.performance_v2 import (  # noqa: E402
     compute_drawdown_recovery_stats,
     compute_return_series,
     compute_sharpe_ratio,

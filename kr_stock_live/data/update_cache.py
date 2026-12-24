@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from kr_stock_live.active_profile import resolve_profile_reference
+from lib.cache_publish import staged_cache
 
 DEFAULT_PROFILE_JSON = (
     ROOT_DIR
@@ -64,13 +66,26 @@ def _string_list(value: Any, *, field_name: str) -> list[str]:
     return [str(item) for item in value]
 
 
+def _disclosure_list_age_days(report_path: Path) -> float | None:
+    """Days since the last run that refreshed the disclosure list.
+
+    Partial runs (quarterly, dividends, XBRL only) also rewrite the report, so its file time
+    does not say when the list was refreshed.
+    """
+    refreshed_at = (_load_report(report_path).get("source_refreshed_at") or {}).get("disclosures")
+    if not refreshed_at:
+        return None
+    age_seconds = time.time() - datetime.fromisoformat(str(refreshed_at)).timestamp()
+    return max(0.0, age_seconds) / 86400.0
+
+
 def _fundamental_raw_update_due(report_path: Path, interval_days: float) -> bool:
     if interval_days < 0:
         raise ValueError("data.fundamental_update.raw_update_interval_days must be non-negative")
-    if interval_days == 0 or not report_path.exists():
+    if interval_days == 0:
         return True
-    age_seconds = max(0.0, time.time() - report_path.stat().st_mtime)
-    return age_seconds >= interval_days * 86400.0
+    age_days = _disclosure_list_age_days(report_path)
+    return age_days is None or age_days >= interval_days
 
 
 def _load_report(path: Path) -> dict[str, Any]:
@@ -128,8 +143,6 @@ def main() -> int:
         source_cache_script,
         source_raw_arg,
         str(raw_dir),
-        source_out_arg,
-        str(source_cache_dir),
         *source_cache_args,
     ]
     if args.start:
@@ -171,7 +184,7 @@ def main() -> int:
                 fundamental_raw_command.extend(["--end-date", args.end])
             _run(fundamental_raw_command, dry_run=args.dry_run)
         else:
-            age_days = max(0.0, time.time() - report_path.stat().st_mtime) / 86400.0
+            age_days = _disclosure_list_age_days(report_path) or 0.0
             print(
                 "fundamental raw update skipped:"
                 f" age_days={age_days:.2f} interval_days={interval_days:g}"
@@ -201,7 +214,16 @@ def main() -> int:
         if args.end:
             fundamental_cache_command.extend(["--end", args.end])
 
-    _run(source_command, dry_run=args.dry_run)
+    if args.dry_run or fundamental_cache_command is not None:
+        # The research-size stock cache is written in place: it feeds no live orders and is large.
+        _run([*source_command, source_out_arg, str(source_cache_dir)], dry_run=args.dry_run)
+    else:
+        with staged_cache(source_cache_dir) as stage:
+            _run([*source_command, source_out_arg, str(stage)], dry_run=False)
+            report_path = stage / "source_cache_report.json"
+            if report_path.exists():
+                report = {**_read_json(report_path), "out_dir": str(source_cache_dir)}
+                report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     if fundamental_cache_command is not None:
         _run(fundamental_cache_command, dry_run=args.dry_run)
     if not args.dry_run:

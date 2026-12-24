@@ -12,6 +12,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from live_common.snapshot_io import to_float
 from kr_stock_live.kis.client import KRKISClient, load_kr_kis_config
 from live_common.kis_base import redacted_account
 
@@ -27,14 +28,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _to_float(value: Any) -> float:
-    try:
-        text = str(value).replace(",", "").strip()
-        return float(text) if text else 0.0
-    except (TypeError, ValueError):
-        return 0.0
-
-
 def _summary(payload: dict[str, Any]) -> dict[str, Any]:
     balance = payload.get("balance") or {}
     output1 = balance.get("output1") or []
@@ -43,10 +36,10 @@ def _summary(payload: dict[str, Any]) -> dict[str, Any]:
         {
             "symbol": str(item.get("pdno") or ""),
             "name": str(item.get("prdt_name") or ""),
-            "qty": _to_float(item.get("hldg_qty")),
-            "orderable_qty": _to_float(item.get("ord_psbl_qty")),
-            "price": _to_float(item.get("prpr")),
-            "value": _to_float(item.get("evlu_amt")),
+            "qty": to_float(item.get("hldg_qty")),
+            "orderable_qty": to_float(item.get("ord_psbl_qty")),
+            "price": to_float(item.get("prpr")),
+            "value": to_float(item.get("evlu_amt")),
         }
         for item in output1
         if isinstance(item, dict)
@@ -58,12 +51,12 @@ def _summary(payload: dict[str, Any]) -> dict[str, Any]:
         "account": payload["account"],
         "holdings_count": len(holdings),
         "holdings": holdings,
-        "cash_krw": _to_float(account.get("dnca_tot_amt")),
-        "total_eval_krw": _to_float(account.get("tot_evlu_amt")),
+        "cash_krw": to_float(account.get("dnca_tot_amt")),
+        "total_eval_krw": to_float(account.get("tot_evlu_amt")),
         "symbol": payload["symbol"],
-        "price_krw": _to_float(price_output.get("stck_prpr")),
-        "orderable_cash_krw": _to_float(orderable_output.get("nrcvb_buy_amt")),
-        "orderable_qty": _to_float(orderable_output.get("nrcvb_buy_qty")),
+        "price_krw": to_float(price_output.get("stck_prpr")),
+        "orderable_cash_krw": to_float(orderable_output.get("nrcvb_buy_amt")),
+        "orderable_qty": to_float(orderable_output.get("nrcvb_buy_qty")),
     }
 
 

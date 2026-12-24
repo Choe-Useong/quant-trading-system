@@ -25,7 +25,7 @@ from us_stock_live.active_profile import resolve_profile_reference
 DEFAULT_CONFIG_JSON = (
     ROOT_DIR
     / "configs"
-    / "stocks"
+    / "live"
     / "grid_us_leveraged2x_ugl_tlt_plain_vs_absmom126_vol10pct_top3_8_99_daily_commonstart_v2.json"
 )
 DEFAULT_PROFILE_JSON = ROOT_DIR / "us_stock_live" / "configs" / "us_2x_ugl_tlt_mom126_top3_p975.json"

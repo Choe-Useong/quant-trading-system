@@ -14,6 +14,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from lib.cache_publish import staged_cache
 from us_stock_live.active_profile import resolve_profile_reference
 
 
@@ -209,34 +210,16 @@ def _drop_recent_incomplete_signal_rows(
     return incomplete_dates
 
 
-def main() -> int:
-    args = build_parser().parse_args()
-    profile_path, _active_payload = resolve_profile_reference(_resolve_path(args.profile_json))
-    profile = _read_json(profile_path)
-    data = profile.get("data") or {}
-    strategy = profile.get("strategy") or {}
-
-    tickers = data.get("tickers") or []
-    if not tickers:
-        raise ValueError("Profile data.tickers must not be empty")
+def _build_cache(data: dict[str, Any], cache_dir: Path, *, window: dict[str, str], args: argparse.Namespace) -> None:
+    """Download prices and write the profile's cache files into cache_dir."""
     trade_csv = _resolve_path(data["trade_csv"])
     signal_csv = _resolve_path(data["signal_csv"])
-    source_cache_dir = _resolve_path(strategy["source_cache_dir"])
-
-    period = args.period or data.get("period") or ""
-    start = args.start or data.get("start") or ""
-    end = args.end or data.get("end") or ""
     build_trade_price = _coerce_bool(data.get("build_trade_price"), default=True)
-
-    reference_tickers = _reference_tickers(data)
-
     trade_csv.parent.mkdir(parents=True, exist_ok=True)
     signal_csv.parent.mkdir(parents=True, exist_ok=True)
-    source_cache_dir.mkdir(parents=True, exist_ok=True)
 
-    window = {"period": period, "start": start, "end": end}
     download_command = _download_command(
-        tickers, trade_csv=trade_csv, signal_csv=signal_csv, data=data, signal_only=not build_trade_price, **window
+        data["tickers"], trade_csv=trade_csv, signal_csv=signal_csv, data=data, signal_only=not build_trade_price, **window
     )
 
     trade_cache_command = [
@@ -245,7 +228,7 @@ def main() -> int:
         "--input-csv",
         str(trade_csv),
         "--out-dir",
-        str(source_cache_dir),
+        str(cache_dir),
         "--output-column-name",
         "trade_price",
         "--write-market-warning",
@@ -257,7 +240,7 @@ def main() -> int:
         "--input-csv",
         str(signal_csv),
         "--out-dir",
-        str(source_cache_dir),
+        str(cache_dir),
         "--output-column-name",
         "signal_price",
     ]
@@ -267,11 +250,11 @@ def main() -> int:
         _run(trade_cache_command, dry_run=args.dry_run)
     _run(signal_cache_command, dry_run=args.dry_run)
     dropped_dates = _drop_recent_incomplete_signal_rows(
-        source_cache_dir,
+        cache_dir,
         recent_rows=int(args.recent_completeness_rows),
         dry_run=bool(args.dry_run),
     )
-    for name, reference in reference_tickers.items():
+    for name, reference in _reference_tickers(data).items():
         reference_csv = signal_csv.with_name(f"{signal_csv.stem}_{name}.csv")
         _run(
             _download_command(
@@ -291,13 +274,37 @@ def main() -> int:
                 "--input-csv",
                 str(reference_csv),
                 "--out-dir",
-                str(source_cache_dir),
+                str(cache_dir),
                 "--output-column-name",
                 name,
             ],
             dry_run=args.dry_run,
         )
-        _align_reference_to_signal(source_cache_dir, name, dropped_dates=dropped_dates, dry_run=bool(args.dry_run))
+        _align_reference_to_signal(cache_dir, name, dropped_dates=dropped_dates, dry_run=bool(args.dry_run))
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    profile_path, _active_payload = resolve_profile_reference(_resolve_path(args.profile_json))
+    profile = _read_json(profile_path)
+    data = profile.get("data") or {}
+    strategy = profile.get("strategy") or {}
+
+    tickers = data.get("tickers") or []
+    if not tickers:
+        raise ValueError("Profile data.tickers must not be empty")
+    source_cache_dir = _resolve_path(strategy["source_cache_dir"])
+
+    period = args.period or data.get("period") or ""
+    start = args.start or data.get("start") or ""
+    end = args.end or data.get("end") or ""
+    _reference_tickers(data)  # Reject a bad profile before any download.
+    window = {"period": period, "start": start, "end": end}
+    if args.dry_run:
+        _build_cache(data, source_cache_dir, window=window, args=args)
+    else:
+        with staged_cache(source_cache_dir) as stage:
+            _build_cache(data, stage, window=window, args=args)
     print(f"updated_source_cache_dir={source_cache_dir}")
     return 0
 

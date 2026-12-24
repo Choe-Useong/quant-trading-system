@@ -35,6 +35,8 @@ if ($validBootstrapPolicies -notcontains $BootstrapPolicy) {
 
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $wrapper = Join-Path $PSScriptRoot "run_us_stock_live_auto.cmd"
+# Runs the wrapper without a console window and returns its exit code to the scheduler
+$hiddenRunner = Join-Path $PSScriptRoot "..\live\run_hidden.vbs" | Resolve-Path | Select-Object -ExpandProperty Path
 
 if (-not (Test-Path -LiteralPath $wrapper)) {
     throw "Missing scheduler wrapper: $wrapper"
@@ -143,8 +145,8 @@ switch ($Action) {
         }
         $wrapperArgs = $wrapperArgParts -join " "
         $actionSpec = New-ScheduledTaskAction `
-            -Execute $wrapper `
-            -Argument $wrapperArgs `
+            -Execute "wscript.exe" `
+            -Argument "`"$hiddenRunner`" `"$wrapper`" $wrapperArgs" `
             -WorkingDirectory $projectRoot
 
         if ($Schedule -eq "daily") {

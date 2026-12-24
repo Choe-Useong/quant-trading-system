@@ -21,9 +21,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from kr_stock_live.trading import run_auto_rebalance as kr_auto
+from kr_stock_live.trading.run_auto_rebalance import RUNNER as kr_auto
+from live_common import stock_runner
 from live_common.state import load_state, read_json, write_json
-from us_stock_live.trading import run_auto_rebalance as us_auto
+from us_stock_live.trading.run_auto_rebalance import RUNNER as us_auto
+
+
+def setUpModule():
+    # These tests use fake brokers; the folder check itself is tested in test_live_folder_v2.py.
+    allowed = patch("live_common.live_folder.require_live_folder")
+    allowed.start()
+    unittest.addModuleCleanup(allowed.stop)
 
 
 class LiveStateSafetyV2Test(unittest.TestCase):
@@ -50,6 +58,22 @@ class LiveStateSafetyV2Test(unittest.TestCase):
             self.assertEqual(read_json(path), original)
             self.assertEqual(list(path.parent.glob(f".{path.name}.*.tmp")), [])
 
+    def test_short_access_denial_is_retried(self) -> None:
+        """LIVE-011: another process holding the state file must not stop a live run."""
+        real_replace, denied = os.replace, []
+
+        def replace(source: object, target: object) -> None:
+            if len(denied) < 2:
+                denied.append(target)
+                raise PermissionError(13, "denied")
+            real_replace(source, target)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            with patch("lib.storage.os.replace", side_effect=replace), patch("lib.storage.time.sleep"):
+                write_json(path, {"version": 1})
+            self.assertEqual((read_json(path), len(denied)), ({"version": 1}, 2))
+
     def test_missing_state_initializes_but_corrupt_state_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
@@ -68,7 +92,7 @@ class LiveStateSafetyV2Test(unittest.TestCase):
             path = Path(directory) / "auto_state.json"
             path.write_text("{broken", encoding="utf-8")
 
-            for loader in (kr_auto._load_json, us_auto._load_json):
+            for loader in (stock_runner._load_json,):
                 with self.subTest(loader=loader.__module__):
                     with self.assertRaises(json.JSONDecodeError):
                         loader(path)
@@ -203,7 +227,7 @@ class UsFillStateTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(RuntimeError):
-                self._run_pending(directory, fills, {"sell_closed_unfilled_replans": us_auto.MAX_CLOSED_UNFILLED_REPLANS})
+                self._run_pending(directory, fills, {"sell_closed_unfilled_replans": stock_runner.MAX_CLOSED_UNFILLED_REPLANS})
             state = read_json(Path(directory) / "auto_state.json")
         self.assertEqual(state["phase"], "sell_submitted")
         self.assertEqual(state["reason"], "sell_orders_closed_unfilled_replan_limit")
@@ -351,7 +375,7 @@ class KrFillStateTest(unittest.TestCase):
         self.assertEqual((result, state["phase"]), ("stop", "sell_submitted"))
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(RuntimeError):
-                self._run_pending(directory, closed, {"sell_closed_unfilled_replans": kr_auto.MAX_CLOSED_UNFILLED_REPLANS})
+                self._run_pending(directory, closed, {"sell_closed_unfilled_replans": stock_runner.MAX_CLOSED_UNFILLED_REPLANS})
             self.assertEqual(read_json(Path(directory) / "auto_state.json")["phase"], "sell_submitted")
 
     def test_main_replans_after_closed_buys(self) -> None:
@@ -639,6 +663,49 @@ class FuturesNotificationTest(unittest.TestCase):
         self.assertIn("로그  demo.log", message)
 
 
+class CacheUpdateNotificationTest(unittest.TestCase):
+    """LIVE-012: an update that leaves a day out still exits 0, so the message has to say it."""
+
+    RUN = "2026-12-23 20:00:02"
+    OLDER = (
+        "[2026-12-16 20:00:01] task=update_cache\n"
+        "signal_completeness_check=drop date=2026-12-15 missing_count=33 missing=BIB-KRW,EEM-KRW\n"
+        "signal_completeness_check=updated dropped=1 rows=5270 latest=2026-12-14\n[exit_code=0]\n"
+    )
+
+    def _message(self, body: str, *, run: str = RUN) -> str:
+        from live_common import notify_task_result as task
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "update.log"
+            log_path.write_text(f"{self.OLDER}[{self.RUN}] task=update_cache\n{body}[exit_code=0]\n", encoding="utf-8")
+            return task.build_message(task.build_parser().parse_args(
+                ["--system-label", "US Stock", "--task-label", "cache_update", "--exit-code", "0",
+                 "--run-ts", run, "--log-file", str(log_path)]))
+
+    def test_missing_latest_day_is_a_warning(self) -> None:
+        message = self._message(
+            "signal_completeness_check=drop date=2026-12-22 missing_count=33 missing=BIB-KRW,EEM-KRW\n"
+            "signal_completeness_check=updated dropped=1 rows=5275 latest=2026-12-21\n")
+        self.assertIn("⚠️", message)
+        self.assertIn("12/22 자료 빠짐", message)
+        self.assertIn("12/21까지의 자료로", message)
+        self.assertNotIn("12/15", message)
+
+    def test_missing_earlier_day_keeps_the_latest_signal_day(self) -> None:
+        message = self._message(
+            "signal_completeness_check=drop date=2026-08-28 missing_count=31 missing=BIB-KRW\n"
+            "signal_completeness_check=updated dropped=1 rows=5196 latest=2026-08-31\n")
+        self.assertIn("08/28 자료 빠짐", message)
+        self.assertNotIn("까지의 자료로", message)
+
+    def test_complete_run_keeps_the_plain_message(self) -> None:
+        ok = "signal_completeness_check=ok latest=2026-12-22 columns=33 recent_rows=10\n"
+        for message in (self._message(ok), self._message(ok, run="2026-12-24 20:00:02")):
+            self.assertTrue(message.startswith("✅"))
+            self.assertNotIn("빠짐", message)
+
+
 # --- LIVE-002: submission records, unknown order outcomes and the broker open-order check -------------
 
 # Order reply as KIS returned it in the 2026 live runs (order-cash and overseas order share the shape).
@@ -878,7 +945,7 @@ class KrExecutePlanSafetyTest(unittest.TestCase):
             argv += ["--execute", "--confirm-live", "--ignore-market-hours"]
         with patch.object(sys, "argv", argv), patch.object(execute_plan, "KRKISClient", Client), patch.object(
             execute_plan, "load_kr_kis_config", return_value=SimpleNamespace(env="live")
-        ), patch.object(execute_plan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+        ), patch("live_common.order_submission.time.sleep"), contextlib.redirect_stdout(io.StringIO()):
             try:
                 code: object = execute_plan.main()
             except KeyboardInterrupt:
@@ -996,7 +1063,7 @@ class UsExecutePlanSafetyTest(unittest.TestCase):
                 "--output-json", str(report_path), "--execute", "--confirm-live", "--ignore-market-hours"]
         with patch.object(sys, "argv", argv), patch.object(execute_plan, "KISClient", Client), patch.object(
             execute_plan, "load_kis_config", return_value=SimpleNamespace(env="live")
-        ), patch.object(execute_plan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+        ), patch("live_common.order_submission.time.sleep"), contextlib.redirect_stdout(io.StringIO()):
             code = execute_plan.main()
         return {"code": code, "report": read_json(report_path), "exchanges": exchanges, "orders": orders}
 
@@ -1006,6 +1073,8 @@ class UsExecutePlanSafetyTest(unittest.TestCase):
         self.assertEqual(result["code"], 1)
         self.assertEqual(len(result["orders"]), 1)
         self.assertEqual([order["status"] for order in result["report"]["submitted_orders"]], ["uncertain"])
+        # This plan has no equity, so the order guard itself failed: that is recorded and the order was still sent.
+        self.assertEqual(result["report"]["order_guard"]["status"], "error")
         self.assertEqual(sorted(set(result["exchanges"])), ["AMEX", "NASD"])
 
     def test_working_order_at_broker_blocks_every_order(self) -> None:
@@ -1052,13 +1121,13 @@ class AutoRunnerSubmissionRecordTest(unittest.TestCase):
 
     def test_submission_is_marked_before_orders_and_unknown_outcomes_stop(self) -> None:
         for auto in (kr_auto, us_auto):
-            with self.subTest(runner=auto.__name__), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(runner=auto.market.folder), tempfile.TemporaryDirectory() as directory:
                 stopped, on_disk, state, reports = self._new_phase(auto, directory, ["submitted", "uncertain"])
                 self.assertTrue(stopped)
                 self.assertEqual(on_disk, ["sell_submitting"])
                 self.assertEqual((state["phase"], state["sell_submit_status"], state["reason"]),
                                  ("sell_submitted", "partial_submitted", "sell_orders_uncertain"))
-            with self.subTest(runner=auto.__name__, only_unknown=True), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(runner=auto.market.folder, only_unknown=True), tempfile.TemporaryDirectory() as directory:
                 stopped, _, state, reports = self._new_phase(auto, directory, ["uncertain"])
                 self.assertEqual((state["phase"], state["sell_submit_status"], state["reason"]),
                                  ("idle", "uncertain", "sell_orders_uncertain"))
@@ -1067,14 +1136,14 @@ class AutoRunnerSubmissionRecordTest(unittest.TestCase):
     def test_report_with_only_unknown_outcomes_does_not_crash_the_runner(self) -> None:
         done = subprocess.CompletedProcess(["execute_plan.py"], 1, stdout="{}", stderr="")
         for auto in (kr_auto, us_auto):
-            with self.subTest(runner=auto.__name__), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(runner=auto.market.folder), tempfile.TemporaryDirectory() as directory:
                 report = Path(directory) / "execution.json"
                 write_json(report, {"submitted_orders": [{"status": "uncertain"}]})
-                with patch.object(auto.subprocess, "run", return_value=done), contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(stock_runner.subprocess, "run", return_value=done), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(auto._run_execution_command(["x"], report_path=report, execute=True), 1)
                 # Definite failures only still stop the runner as before.
                 write_json(report, {"submitted_orders": [{"status": "error"}]})
-                with patch.object(auto.subprocess, "run", return_value=done), contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(stock_runner.subprocess, "run", return_value=done), contextlib.redirect_stdout(io.StringIO()):
                     with self.assertRaises(subprocess.CalledProcessError):
                         auto._run_execution_command(["x"], report_path=report, execute=True)
 
@@ -1103,7 +1172,7 @@ class AutoRunnerSubmissionRecordTest(unittest.TestCase):
 
     def test_interrupted_submission_is_recorded_then_planned_again(self) -> None:
         for auto in (kr_auto, us_auto):
-            with self.subTest(runner=auto.__name__), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(runner=auto.market.folder), tempfile.TemporaryDirectory() as directory:
                 phases, state = self._resume(auto, directory, [{"symbol": "069500", "side": "sell", "qty": 3, "status": "sending"}])
                 self.assertEqual(phases, ["sell", "buy"])
                 self.assertEqual(state["interrupted_submission"]["phase"], "sell")
@@ -1112,7 +1181,7 @@ class AutoRunnerSubmissionRecordTest(unittest.TestCase):
     def test_run_stopped_before_its_first_order_is_not_flagged(self) -> None:
         for auto in (kr_auto, us_auto):
             for entries in (None, []):
-                with self.subTest(runner=auto.__name__, report=entries), tempfile.TemporaryDirectory() as directory:
+                with self.subTest(runner=auto.market.folder, report=entries), tempfile.TemporaryDirectory() as directory:
                     phases, state = self._resume(auto, directory, entries)
                     self.assertEqual(phases, ["sell", "buy"])
                     self.assertNotIn("interrupted_submission", state)
@@ -1123,7 +1192,7 @@ class PreviewRunDirTest(unittest.TestCase):
 
     def test_preview_leaves_the_live_pending_state_alone(self) -> None:
         for auto, market in ((kr_auto, "kr_stock_live"), (us_auto, "us_stock_live")):
-            with self.subTest(runner=auto.__name__), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(runner=auto.market.folder), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 live_dir = root / market / ".cache" / "runs" / "profile" / "auto"
                 pending = {"phase": "sell_submitted", "sell_execution": "x_sell_execution.json", "sell_submit_status": "submitted"}
@@ -1136,7 +1205,7 @@ class PreviewRunDirTest(unittest.TestCase):
                     return 0
 
                 argv = ["run_auto_rebalance.py", "--state-json", str(root / "state.json"), "--skip-cache-update"]
-                with patch.object(sys, "argv", argv), patch.object(auto, "ROOT_DIR", root), patch.object(
+                with patch.object(sys, "argv", argv), patch.object(stock_runner, "ROOT_DIR", root), patch.object(
                     auto, "resolve_profile_reference", return_value=(root / "profile.json", None)
                 ), patch.object(auto, "_build_plan", return_value=plan), patch.object(
                     auto, "_run_execution_command", side_effect=fake_execution
@@ -1152,7 +1221,7 @@ class PreviewRunDirTest(unittest.TestCase):
 
         profile = Path("configs/profile.json")
         for auto in (kr_auto, us_auto):
-            with self.subTest(runner=auto.__name__):
+            with self.subTest(runner=auto.market.folder):
                 self.assertEqual(auto._run_dir(profile, "", execute=True).name, "auto")
                 self.assertEqual(auto._run_dir(profile, "", execute=False).name, "preview")
                 self.assertEqual(auto._run_dir(profile, str(Path.cwd() / "chosen"), execute=False).name, "chosen")

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
 from numba import njit, prange
 
+from lib.dataframes import age_days_frame
 from lib.specs import FilterStageSpec, RankFilterSpec, UniverseSpec, ValueFilterSpec
 from lib.dataframes import CACHE_ELIGIBILITY_FRAME
 
@@ -51,19 +51,6 @@ def holding_selection_start(backtest: dict, *, eval_start=None, trim_start_mode=
             raise ValueError("Invalid holding trim_start_timestamp")
         start = configured if start is None else max(start, configured)
     return start
-
-
-def _age_days_from_frame(frame: pd.DataFrame) -> pd.DataFrame:
-    index = pd.to_datetime(frame.index, utc=False)
-    result = pd.DataFrame(np.nan, index=frame.index, columns=frame.columns, dtype=float)
-    for column in frame.columns:
-        valid_mask = frame[column].notna()
-        if not bool(valid_mask.any()):
-            continue
-        first_valid = pd.Timestamp(index[valid_mask.to_numpy()].min())
-        age_days = (index - first_valid).total_seconds() / 86400.0
-        result[column] = pd.Series(age_days, index=frame.index).where(valid_mask)
-    return result
 
 
 def _bucket_for_rank(rank: int, size: int, quantiles: int) -> int:
@@ -255,11 +242,43 @@ def _rank_frame(
     if rank_cache is not None and cache_key is not None:
         cached = rank_cache.get(cache_key)
         if cached is not None:
-            return cached
+            return _unpack_ranks(cached)
     ranks = rank_rows_first(scoped, ascending=ascending)
     if rank_cache is not None and cache_key is not None:
-        rank_cache[cache_key] = ranks
+        rank_cache[cache_key] = _pack_ranks(ranks)
     return ranks
+
+
+def _pack_ranks(ranks: pd.DataFrame) -> pd.DataFrame:
+    """Ranks are whole numbers from 1, so int16 (0 = missing) keeps them exactly in a quarter of the memory."""
+    if ranks.shape[1] > np.iinfo(np.int16).max:
+        return ranks
+    return pd.DataFrame(np.nan_to_num(ranks.to_numpy(dtype=float), nan=0.0).astype(np.int16),
+                        index=ranks.index, columns=ranks.columns)
+
+
+def _unpack_ranks(cached: pd.DataFrame) -> pd.DataFrame:
+    if cached.shape[1] > np.iinfo(np.int16).max:
+        return cached
+    packed = cached.to_numpy()
+    values = packed.astype(float)
+    values[packed == 0] = np.nan
+    return pd.DataFrame(values, index=cached.index, columns=cached.columns)
+
+
+def _in_quantile_buckets(ranks: pd.DataFrame, counts: np.ndarray, quantiles: int, bucket_values) -> pd.DataFrame:
+    """Whether each rank falls into one of the 1-based quantile buckets of its row (missing: no)."""
+    bucket = ranks.to_numpy(dtype=float, copy=True)
+    bucket -= 1.0
+    bucket *= float(quantiles)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bucket /= counts[:, None]
+    np.floor(bucket, out=bucket)
+    bucket += 1.0
+    selected = np.zeros(bucket.shape, dtype=bool)
+    for value in bucket_values:
+        selected |= bucket == float(value)
+    return pd.DataFrame(selected, index=ranks.index, columns=ranks.columns)
 
 
 def _apply_rank_filter(
@@ -273,7 +292,8 @@ def _apply_rank_filter(
     candidates_key: tuple[object, ...] | None = None,
     base_key: tuple[object, ...] | None = None,
 ) -> pd.DataFrame:
-    values = _shift_frame(feature_frame, rank_filter.lag)
+    # Only read below, so an unlagged feature needs no copy.
+    values = feature_frame if rank_filter.lag <= 0 else _shift_frame(feature_frame, rank_filter.lag)
     scope = (rank_filter.scope or "filtered").lower()
     if scope in {"filtered", "candidates"}:
         scoped = values.where(candidates)
@@ -283,6 +303,7 @@ def _apply_rank_filter(
         scoped_key = base_key
     else:
         raise ValueError(f"Unsupported rank filter scope: {rank_filter.scope}")
+    del values
     cache_key = None
     if rank_cache_namespace is not None and scoped_key is not None:
         cache_key = (
@@ -301,10 +322,9 @@ def _apply_rank_filter(
         selected = ranks.le(float(rank_filter.top_n)).fillna(False)
         return candidates & selected
     if rank_filter.mode == "quantile":
-        counts = scoped.notna().sum(axis=1).astype(float)
-        bucket = 1.0 + np.floor((ranks.sub(1.0)).mul(float(rank_filter.quantiles)).div(counts, axis=0))
-        selected = bucket.isin([float(value) for value in rank_filter.bucket_values]).fillna(False)
-        return candidates & selected
+        counts = scoped.notna().sum(axis=1).to_numpy(dtype=float)
+        del scoped
+        return candidates & _in_quantile_buckets(ranks, counts, rank_filter.quantiles, rank_filter.bucket_values)
     raise ValueError(f"Unsupported rank filter mode: {rank_filter.mode}")
 
 
@@ -351,10 +371,9 @@ def _apply_final_selection(
         selected = ranks.le(float(spec.top_n)).fillna(False)
         return candidates & selected
     if spec.mode == "quantile":
-        counts = scoped.notna().sum(axis=1).astype(float)
-        bucket = 1.0 + np.floor((ranks.sub(1.0)).mul(float(spec.quantiles)).div(counts, axis=0))
-        selected = bucket.isin([float(value) for value in spec.bucket_values]).fillna(False)
-        return candidates & selected
+        counts = scoped.notna().sum(axis=1).to_numpy(dtype=float)
+        del scoped
+        return candidates & _in_quantile_buckets(ranks, counts, spec.quantiles, spec.bucket_values)
     raise ValueError(f"Unsupported universe mode: {spec.mode}")
 
 
@@ -515,7 +534,7 @@ def build_universe_mask_v2(
     if effective_spec.min_age_days is not None:
         if "trade_price" not in feature_frames:
             raise ValueError("trade_price frame is required for min_age_days in frame_v2")
-        age_frame = _age_days_from_frame(feature_frames["trade_price"])
+        age_frame = age_days_frame(feature_frames["trade_price"])
         base &= age_frame.ge(float(effective_spec.min_age_days)).fillna(False)
 
     started = effective_spec.start_min_cross_section_size <= 0

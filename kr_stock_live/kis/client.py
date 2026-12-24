@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from live_common import live_folder
 from live_common.env import ENV_PATH, load_dotenv
 from live_common.kis_base import (
     KISBaseClient,
@@ -14,7 +15,6 @@ from live_common.kis_base import (
     KISConfig,
     KIS_PAPER_BASE_URL,
     KIS_REAL_BASE_URL,
-    TOKEN_EXPIRY_SAFETY_SECONDS,
 )
 
 
@@ -83,22 +83,6 @@ class KRKISClient(KISBaseClient):
     def _token_cache_path(self) -> Path:
         profile = getattr(self.config, "account_profile", "default")
         return Path(__file__).resolve().parents[1] / ".cache" / f"kis_token_{self.config.env}_{profile}.json"
-
-    def _load_cached_token(self) -> str | None:
-        cache_path = self._token_cache_path()
-        if not cache_path.exists():
-            return None
-        try:
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        token = str(payload.get("access_token", "")).strip()
-        expires_at = float(payload.get("expires_at", 0.0) or 0.0)
-        if not token or expires_at <= time.time() + TOKEN_EXPIRY_SAFETY_SECONDS:
-            return None
-        self._access_token = token
-        self._access_token_expires_at = expires_at
-        return token
 
     def _write_cached_token(self, token: str, expires_at: float) -> None:
         cache_path = self._token_cache_path()
@@ -193,6 +177,7 @@ class KRKISClient(KISBaseClient):
         if qty <= 0:
             raise KISError("qty must be positive")
 
+        live_folder.require_live_folder()
         tr_id = ("TTTC0012U" if self.is_live else "VTTC0012U") if side == "buy" else (
             "TTTC0011U" if self.is_live else "VTTC0011U"
         )

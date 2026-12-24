@@ -6,49 +6,30 @@ import json
 import sys
 from pathlib import Path
 
-import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from lib.dataframes import write_wide_frame
+from lib.candidate_targets_v2 import _read_warning_frame
 from lib.feature_graph_v2 import referenced_markets_for_feature_specs
 from lib.features_v2 import build_feature_frames_from_cache
 from lib.market_scores_v2 import build_market_score_frame, required_markets_for_market_score_spec
 from lib.spec_io import load_feature_specs, load_market_score_spec, load_universe_spec, load_weight_spec
 from lib.universe_v2 import build_universe_mask_v2, validate_holding_selection_config
 from lib.weights_v2 import build_weight_frame_v2, is_change_only_weight_output, to_change_only_target_frame
-from lib.vectorbt_adapter import VectorBTSpec
-from lib.backtest_engine_v2 import resolve_benchmark_curve_v2 as resolve_benchmark_curve
-from lib.backtest_engine_v2 import DEFAULT_ARTIFACT_FORMAT, BacktestResultV2, run_backtest_v2, write_backtest_frame
-from lib.backtest_engine_v2 import apply_observed_universe_policy_v2, record_data_policy_audit_v2, funding_usage_starts_v2
-from lib.backtest_engine_v2 import write_backtest_analysis_v2, record_execution_availability_summary_v2
-from scripts.run_vectorbt import (
-    benchmark_comparison_period_summary,
-    benchmark_summary,
-    build_benchmark_comparison_curves,
-    compute_benchmark_regression_stats,
-    compute_drawdown_recovery_stats,
-    compute_excess_curves,
-    compute_factor_regression_stats,
-    compute_information_ratio,
-    compute_recent_1y_stats,
-    compute_recent_2y_stats,
-    compute_recent_extra_period_stats,
-    compute_return_series,
-    compute_rolling_information_ratio,
-    infer_timeframe,
-    load_price_frame,
-    periods_per_day_for_timeframe,
-    print_summary,
-    resolve_periods_per_year,
-    resolve_risk_free_returns,
-    summarize_rolling_information_ratio,
-    strategy_performance_summary,
-    timeframe_to_pandas_freq,
-    trim_frames_to_first_weight,
-    write_summary_csv,
+from lib.backtest_engine_v2 import DEFAULT_ARTIFACT_FORMAT
+from lib.backtest_engine_v2 import apply_observed_universe_policy_v2, funding_usage_starts_v2
+from lib.backtest_run_v2 import (
+    RunSettings, add_analysis_rows, load_separate_benchmark_prices, run_and_summarize, save_run_artifacts,
 )
+from lib.performance_v2 import (
+    load_price_frame,
+    print_summary,
+    trim_frames_to_first_weight,
+)
+from lib.storage import limit_research_memory
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -164,15 +145,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _write_wide_frame(path: Path, frame: pd.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    output = frame.copy()
-    output.index = pd.to_datetime(output.index, utc=False)
-    output = output.sort_index().sort_index(axis=1)
-    output = output.reset_index(names="date_utc")
-    output.to_parquet(path, index=False)
-
-
 def _resolve_required_feature_markets(feature_specs, universe_spec, market_score_spec=None) -> list[str] | None:
     explicit_markets: set[str] = set()
     if universe_spec.allowed_markets:
@@ -192,32 +164,8 @@ def _resolve_output_feature_markets(universe_spec) -> list[str] | None:
     return sorted(str(market).upper() for market in universe_spec.allowed_markets)
 
 
-def _read_warning_frame(
-    source_cache_dir: Path,
-    *,
-    market_columns: list[str] | None = None,
-    max_markets: int | None = None,
-    require_warning: bool = False,
-) -> pd.DataFrame:
-    warning_path = source_cache_dir / "market_warning.parquet"
-    if not warning_path.exists():
-        if require_warning:
-            raise FileNotFoundError(f"market_warning.parquet is required when exclude_warnings=true: {warning_path}")
-        return pd.DataFrame()
-
-    requested_columns = None if market_columns is None else sorted({str(column).upper() for column in market_columns})
-    try:
-        warning_frame = pd.read_parquet(warning_path, columns=requested_columns)
-    except Exception:
-        warning_frame = pd.read_parquet(warning_path)
-        if requested_columns is not None:
-            warning_frame = warning_frame.reindex(columns=requested_columns)
-    warning_frame.index = pd.to_datetime(warning_frame.index, utc=False)
-    if requested_columns is not None:
-        warning_frame = warning_frame.reindex(columns=requested_columns)
-    elif max_markets is not None:
-        warning_frame = warning_frame.reindex(columns=sorted(warning_frame.columns)[: max_markets])
-    return warning_frame.sort_index().sort_index(axis=1)
+def _optional_json(text: str):
+    return json.loads(text) if text else None
 
 
 def main() -> None:
@@ -274,25 +222,36 @@ def main() -> None:
 
     if args.save_weights_parquet:
         weights_path = portfolio_dir / "weights_v2.parquet"
-        _write_wide_frame(weights_path, weight_frame)
+        write_wide_frame(weights_path, weight_frame)
 
-    benchmark_price_column = str(args.benchmark_price_column or args.execution_price_column)
-    benchmark_market = str(args.benchmark_market).upper()
-    benchmark_source_cache_dir = (
-        Path(args.benchmark_source_cache_dir) if args.benchmark_source_cache_dir else source_cache_dir
-    )
-    benchmark_uses_strategy_price_frame = (
-        args.benchmark_mode == "single_market"
-        and benchmark_price_column == args.execution_price_column
-        and benchmark_source_cache_dir.resolve() == source_cache_dir.resolve()
+    settings = RunSettings.from_payload(
+        {
+            "price_column": args.execution_price_column,
+            "init_cash": args.init_cash,
+            "fees": args.fees,
+            "slippage": args.slippage,
+            "timeframe": args.timeframe,
+            "periods_per_year": args.periods_per_year,
+            "benchmark_market": args.benchmark_market,
+            "benchmark_mode": args.benchmark_mode,
+            "benchmark_price_column": args.benchmark_price_column,
+            "benchmark_source_cache_dir": args.benchmark_source_cache_dir,
+            "benchmark_fixed_weights": _optional_json(args.benchmark_fixed_weights_json),
+            "benchmark_rebalance_frequency": args.benchmark_rebalance_frequency,
+            "benchmark_listed_normalize": args.benchmark_listed_normalize,
+            "risk_free_rate": _optional_json(args.risk_free_rate_json),
+            "factor_regression": _optional_json(args.factor_regression_json),
+        },
+        Path(args.candle_dir),
+        source_cache_dir,
     )
     price_market_columns = None
     if required_feature_markets is not None:
         price_market_set = set(required_feature_markets)
         if weight_spec.hedge is not None:
             price_market_set.update(weight_frame.columns)
-        if benchmark_uses_strategy_price_frame:
-            price_market_set.add(benchmark_market)
+        if settings.benchmark_uses_strategy_prices:
+            price_market_set.add(settings.benchmark_market)
         price_market_columns = sorted(price_market_set)
     price_frame = load_price_frame(
         Path(args.candle_dir),
@@ -301,197 +260,33 @@ def main() -> None:
         source_cache_dir=source_cache_dir,
         market_columns=price_market_columns,
     )
-    benchmark_price_frame = None
-    if args.benchmark_mode == "single_market" and not benchmark_uses_strategy_price_frame:
-        benchmark_price_frame = load_price_frame(
-            Path(args.candle_dir),
-            benchmark_price_column,
-            load_mode="wide",
-            source_cache_dir=benchmark_source_cache_dir,
-            market_columns=[benchmark_market],
-        )
+    benchmark_price_frame = load_separate_benchmark_prices(settings)
     price_frame, weight_frame, trimmed_start_timestamp = trim_frames_to_first_weight(
         price_frame,
         weight_frame,
         mode=args.trim_start_mode,
     )
-    if benchmark_price_frame is not None and not price_frame.empty:
-        benchmark_price_frame = benchmark_price_frame.loc[
-            (benchmark_price_frame.index >= price_frame.index.min())
-            & (benchmark_price_frame.index <= price_frame.index.max())
-        ]
     if change_only_weights:
         weight_frame = to_change_only_target_frame(weight_frame, scope=weight_spec.change_only_scope)
 
-    timeframe = infer_timeframe(Path(args.candle_dir), args.timeframe)
-    periods_per_year = resolve_periods_per_year(timeframe, args.periods_per_year)
-    periods_per_day = periods_per_day_for_timeframe(timeframe)
-    pandas_freq = timeframe_to_pandas_freq(timeframe)
-
-    portfolio = run_backtest_v2(
-        price_frame=price_frame,
-        target_weight_frame=weight_frame,
-        spec=VectorBTSpec(
-            price_column=args.execution_price_column,
-            init_cash=args.init_cash,
-            fees=args.fees,
-            slippage=args.slippage,
-            freq=pandas_freq,
-        ),
-        payload=backtest_payload,
-        source_cache_dir=source_cache_dir,
-        timeframe=timeframe,
-        feature_frames=feature_frames,
+    run = run_and_summarize(
+        settings, backtest_payload, price_frame, weight_frame, benchmark_price_frame,
+        feature_frames=feature_frames, data_exclusions=data_exclusions,
+        trim_start_mode=args.trim_start_mode, trimmed_start_timestamp=trimmed_start_timestamp,
+        rolling_ir=True,
     )
-    record_data_policy_audit_v2(portfolio, data_exclusions)
-
-    summary = portfolio.stats(settings={"freq": pandas_freq})
-    summary = record_execution_availability_summary_v2(portfolio, summary)
-    if "Benchmark Return [%]" in summary.index:
-        summary = summary.rename(index={"Benchmark Return [%]": "VectorBT Benchmark Return [%]"})
-    equity_curve = portfolio.value()
-    benchmark_curve, benchmark_label = resolve_benchmark_curve(
-        source_cache_dir=source_cache_dir,
-        benchmark_source_cache_dir=benchmark_source_cache_dir,
-        benchmark_price_column=benchmark_price_column,
-        price_frame=price_frame,
-        portfolio=portfolio,
-        init_cash=args.init_cash,
-        benchmark_mode=args.benchmark_mode,
-        benchmark_market=benchmark_market,
-        benchmark_price_frame=benchmark_price_frame,
-        vectorbt_spec=VectorBTSpec(
-            price_column=args.execution_price_column,
-            init_cash=args.init_cash,
-            fees=args.fees,
-            slippage=args.slippage,
-            freq=pandas_freq,
-        ),
-        benchmark_fixed_weights=(json.loads(args.benchmark_fixed_weights_json) if args.benchmark_fixed_weights_json else None),
-        benchmark_rebalance_frequency=args.benchmark_rebalance_frequency,
-        benchmark_listed_normalize=bool(args.benchmark_listed_normalize),
-    )
-    comparison_equity_curve, aligned_benchmark_curve = build_benchmark_comparison_curves(
-        equity_curve,
-        benchmark_curve,
-        args.init_cash,
-    )
-    risk_free_returns, risk_free_stats = resolve_risk_free_returns(
-        json.loads(args.risk_free_rate_json) if args.risk_free_rate_json else None,
-        equity_curve.index.union(aligned_benchmark_curve.index),
-        periods_per_year,
-    )
-    benchmark_stats = benchmark_summary(
-        aligned_benchmark_curve,
-        args.init_cash,
-        benchmark_label,
-        annualization_factor=periods_per_year,
-        benchmark_mode=args.benchmark_mode,
-        risk_free=risk_free_returns,
-    )
-    comparison_period_stats = benchmark_comparison_period_summary(
-        comparison_equity_curve,
-        annualization_factor=periods_per_year,
-    )
-    comparison_strategy_returns = compute_return_series(comparison_equity_curve)
-    benchmark_returns = compute_return_series(aligned_benchmark_curve)
-    ir_stats = compute_information_ratio(
-        comparison_strategy_returns,
-        benchmark_returns,
-        annualization_factor=periods_per_year,
-    )
-    regression_stats = compute_benchmark_regression_stats(
-        comparison_strategy_returns,
-        benchmark_returns,
-        annualization_factor=periods_per_year,
-        risk_free=risk_free_returns,
-    )
-    factor_stats = compute_factor_regression_stats(
-        equity_curve,
-        json.loads(args.factor_regression_json) if args.factor_regression_json else None,
-        periods_per_year,
-    )
-    excess_returns, excess_equity_curve = compute_excess_curves(
-        comparison_equity_curve,
-        aligned_benchmark_curve,
-        args.init_cash,
-    )
-    rolling_ir = compute_rolling_information_ratio(
-        excess_returns,
-        periods_per_day=periods_per_day,
-        annualization_factor=periods_per_year,
-    )
-    recent_1y_stats = compute_recent_1y_stats(
-        comparison_equity_curve,
-        aligned_benchmark_curve,
-        annualization_factor=periods_per_year,
-    )
-    recent_2y_stats = compute_recent_2y_stats(
-        comparison_equity_curve,
-        aligned_benchmark_curve,
-        annualization_factor=periods_per_year,
-    )
-    recent_extra_stats = compute_recent_extra_period_stats(
-        comparison_equity_curve,
-        aligned_benchmark_curve,
-        annualization_factor=periods_per_year,
-    )
-    rolling_ir_summary = summarize_rolling_information_ratio(rolling_ir)
-    strategy_stats = strategy_performance_summary(
-        equity_curve,
-        annualization_factor=periods_per_year,
-        initial_cash=args.init_cash,
-        risk_free=risk_free_returns,
-    )
-    for metric_name, metric_value in strategy_stats.items():
-        summary.loc[metric_name] = metric_value
-    summary.loc["Load Mode"] = "wide"
-    summary.loc["Weights CSV Format"] = "wide"
-    summary.loc["Trim Start Mode"] = args.trim_start_mode
-    if trimmed_start_timestamp is not None:
-        summary.loc["Trimmed Start Timestamp"] = trimmed_start_timestamp.isoformat()
-    summary.loc["Timeframe"] = timeframe
-    summary.loc["Execution Price Column"] = args.execution_price_column
-    summary.loc["Benchmark Price Column"] = benchmark_price_column
-    summary.loc["Benchmark Source Cache Dir"] = str(benchmark_source_cache_dir)
-    summary.loc["Periods Per Year"] = periods_per_year
-    summary = pd.concat(
-        [
-            summary,
-            comparison_period_stats,
-            benchmark_stats,
-            ir_stats,
-            regression_stats,
-            factor_stats,
-            recent_1y_stats,
-            recent_2y_stats,
-            recent_extra_stats,
-            risk_free_stats,
-            compute_drawdown_recovery_stats(equity_curve),
-            rolling_ir_summary,
-        ]
-    )
-
-    summary.loc["Artifact Format"] = args.artifact_format
-    summary = pd.concat([summary, write_backtest_analysis_v2(
-        portfolio, out_dir, equity_curve=equity_curve, init_cash=args.init_cash)])
-    print_summary(summary)
-    if isinstance(portfolio, BacktestResultV2):
-        portfolio.save_artifacts(out_dir, artifact_format=args.artifact_format)
-    write_backtest_frame(out_dir / "equity_curve.csv", equity_curve, artifact_format=args.artifact_format)
-    write_backtest_frame(out_dir / "benchmark_curve.csv", aligned_benchmark_curve, artifact_format=args.artifact_format)
-    write_backtest_frame(out_dir / "excess_equity_curve.csv", excess_equity_curve, artifact_format=args.artifact_format)
-    if args.save_excess_returns_csv:
-        write_backtest_frame(out_dir / "excess_returns.csv", excess_returns, artifact_format=args.artifact_format)
-    if args.save_rolling_ir_csv:
-        write_backtest_frame(out_dir / "rolling_information_ratio.csv", rolling_ir, artifact_format=args.artifact_format)
+    run.summary.loc["Execution Price Column"] = args.execution_price_column
+    add_analysis_rows(run, out_dir, settings.init_cash, args.artifact_format)
+    print_summary(run.summary)
+    save_run_artifacts(run, out_dir, args.artifact_format,
+                       excess_returns=args.save_excess_returns_csv, rolling_ir=args.save_rolling_ir_csv)
     if args.save_target_weights_full:
         weight_frame.to_csv(out_dir / "target_weights_full.csv", encoding="utf-8-sig")
-    write_summary_csv(out_dir / "summary.csv", summary)
 
     print("Resolved load mode: wide")
     print(f"Wrote {args.engine} results to {out_dir}")
 
 
 if __name__ == "__main__":
+    limit_research_memory()
     main()

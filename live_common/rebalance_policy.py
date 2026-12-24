@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -67,3 +68,98 @@ def evaluate_cash_topup(
         "buy_allowed": needed and phase in {"buy", "full"},
         "reason": CASH_TOPUP_REASON if needed else "",
     }
+
+
+def signal_change_decision(
+    *,
+    trade_mode: str,
+    bootstrap_policy: str,
+    change_timestamp: Any,
+    last_executed_change_timestamp: Any,
+    strategy_holdings_present: bool,
+) -> tuple[bool, str]:
+    """Whether the current signal change may be traded, and why; each change is traded once."""
+    if trade_mode != "signal-change-only":
+        return True, "always"
+    if not change_timestamp:
+        return False, "no_signal_change_event"
+    if last_executed_change_timestamp == change_timestamp:
+        return False, CHANGE_ALREADY_EXECUTED
+    if last_executed_change_timestamp:
+        return True, "new_unexecuted_change_event"
+    if bootstrap_policy == "always":
+        return True, "bootstrap_state_missing"
+    if bootstrap_policy == "empty-account" and not strategy_holdings_present:
+        return True, "bootstrap_empty_account"
+    return False, "state_missing_bootstrap_blocked"
+
+
+@dataclass(frozen=True)
+class RebalanceDecision:
+    allowed: bool
+    reason: str
+    topup: bool  # only buy with excess cash; the signal change itself is already executed
+    topup_buy_allowed: bool
+    report_fields: dict[str, Any]
+
+
+def decide_rebalance(
+    *,
+    profile: dict[str, Any],
+    phase: str,
+    trade_mode: str,
+    bootstrap_policy: str,
+    change_timestamp: Any,
+    last_executed_change_timestamp: Any,
+    strategy_holdings_present: bool,
+    cash: float,
+    equity: float,
+    target_weight_total: float,
+) -> RebalanceDecision:
+    allowed, reason = signal_change_decision(
+        trade_mode=trade_mode,
+        bootstrap_policy=bootstrap_policy,
+        change_timestamp=change_timestamp,
+        last_executed_change_timestamp=last_executed_change_timestamp,
+        strategy_holdings_present=strategy_holdings_present,
+    )
+    enabled, min_cash_pct = cash_topup_config(profile)
+    topup = evaluate_cash_topup(
+        phase=phase,
+        rebalance_reason=reason,
+        cash=cash,
+        equity=equity,
+        enabled=enabled,
+        min_cash_pct=min_cash_pct,
+        target_weight_total=target_weight_total,
+    )
+    if topup["needed"]:
+        reason = CASH_TOPUP_REASON if topup["buy_allowed"] else CASH_TOPUP_WAITING_BUY_REASON
+    return RebalanceDecision(
+        allowed=allowed or topup["needed"],
+        reason=reason,
+        topup=topup["needed"],
+        topup_buy_allowed=topup["buy_allowed"],
+        report_fields={
+            "strategy_holdings_present": strategy_holdings_present,
+            "cash_topup_enabled": enabled,
+            "cash_topup_min_cash_pct": min_cash_pct,
+            "cash_topup_cash_pct": topup["cash_pct"],
+            "cash_topup_target_cash_pct": topup["target_cash_pct"],
+            "cash_topup_excess_cash_pct": topup["excess_cash_pct"],
+            "cash_topup_needed": topup["needed"],
+            "cash_topup_buy_allowed": topup["buy_allowed"],
+        },
+    )
+
+
+def apply_phase(rows: list[dict[str, Any]], phase: str, *, currency: str) -> None:
+    """Keep only the sells or only the buys of a plan; "full" keeps both and is for review."""
+    if phase == "full":
+        return
+    for row in rows:
+        row["phase_blocked"] = row["raw_action"] != phase
+        if row["phase_blocked"]:
+            row["action"] = "hold"
+            row["order_qty"] = 0
+            row[f"order_notional_{currency}"] = 0.0

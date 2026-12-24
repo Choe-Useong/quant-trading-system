@@ -12,6 +12,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from lib.dataframes import write_wide_frame
 from lib.features_v2 import build_feature_frames_from_cache
 from lib.spec_io import load_feature_specs
 
@@ -55,15 +56,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _write_wide_frame(path: Path, frame: pd.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    output = frame.copy()
-    output.index = pd.to_datetime(output.index, utc=False)
-    output = output.sort_index().sort_index(axis=1)
-    output = output.reset_index(names="date_utc")
-    output.to_parquet(path, index=False)
-
-
 def main() -> int:
     args = build_parser().parse_args()
     source_cache_dir = Path(args.source_cache_dir)
@@ -83,7 +75,7 @@ def main() -> int:
     for column_name in columns_to_write:
         if column_name not in feature_frames:
             raise SystemExit(f"Missing frame for requested feature column: {column_name}")
-        _write_wide_frame(out_dir / f"{column_name}.parquet", feature_frames[column_name])
+        write_wide_frame(out_dir / f"{column_name}.parquet", feature_frames[column_name])
 
     primary_name = requested_columns[0] if requested_columns else next(iter(feature_frames.keys()), None)
     primary_frame = feature_frames[primary_name] if primary_name is not None else pd.DataFrame()

@@ -17,6 +17,8 @@ $ErrorActionPreference = "Stop"
 
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $wrapper = Join-Path $PSScriptRoot "run_live_job_v2.cmd"
+# Runs the wrapper without a console window and returns its exit code to the scheduler
+$hiddenRunner = Join-Path $PSScriptRoot "..\live\run_hidden.vbs" | Resolve-Path | Select-Object -ExpandProperty Path
 
 if (-not (Test-Path -LiteralPath $wrapper)) {
     throw "Missing scheduler wrapper: $wrapper"
@@ -63,8 +65,8 @@ switch ($Action) {
     "install" {
         $startAt = Get-NextStartAt -Minute $Minute
         $actionSpec = New-ScheduledTaskAction `
-            -Execute $wrapper `
-            -Argument $Mode `
+            -Execute "wscript.exe" `
+            -Argument "`"$hiddenRunner`" `"$wrapper`" $Mode" `
             -WorkingDirectory $projectRoot
 
         $trigger = New-ScheduledTaskTrigger `

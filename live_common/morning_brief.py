@@ -40,18 +40,21 @@ from live_common.notify_live_result import (
     _short_error,
 )
 from live_common.notify_task_result import KNOWN_ERRORS
+from live_common.order_guard import review_warnings
 
 MARKER_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})( UTC)?\]\s*(.*)$")
-EXIT_RE = re.compile(r"^\[(?:(candle_update|cache_build)_)?exit_code=(-?\d+)\]")
-DEMO_SUMMARY_RE = re.compile(r"\borders=(\d+) filled=(\d+) failed=(\d+)")
+EXIT_RE = re.compile(r"^\[(?:(candle_update|cache_build|export)_)?exit_code=(-?\d+)\]")
+EXCHANGE_SUMMARY_RE = re.compile(r"\borders=(\d+) filled=(\d+) failed=(\d+)")
 OUTPUT_DIR_PARTS = ("live", ".cache", "ops")
 TELEGRAM_LIMIT = 3900
+MAX_ORDER_WARNINGS = 5  # per system
 
 TASK_LABELS = {
     "CoinProject 4core V2 Live": "업비트 현물",
-    "CoinProject Binance Futures Live Runner": "선물 데모",
+    "CoinProject Binance Futures Live Runner": "선물 실계좌·데모",
     "CoinProject Hyperliquid Snapshot Collector": "하이퍼리퀴드 수집",
     "CoinProject KR ETF ISA Cache Update": "국내 ETF 데이터 갱신",
+    "CoinProject KR Stock Cache Update": "국내 주식 데이터 갱신",
     "CoinProject KR ETF ISA Live": "국내 ETF 매매",
     "CoinProject US Stock Cache Update": "미국 ETF 데이터 갱신",
     "CoinProject US Stock Live Daily": "미국 ETF 매매",
@@ -152,6 +155,13 @@ def _run_error(run: RunRecord) -> str:
     error = _last_error(main_lines)
     if error:
         return error
+    # Optional export step after a successful update (kr_stock_live run_kr_stock_update_cache.cmd export-query).
+    if "task=export_query_tables" in run.lines:
+        export_lines = run.lines[run.lines.index("task=export_query_tables") + 1:]
+        error = _last_error(export_lines[:next((i for i, line in enumerate(export_lines)
+                                                if line.startswith("[export_exit_code=")), len(export_lines))])
+        if error:
+            return error
     return next(
         (line.strip() for line in reversed(main_lines) if line.startswith("abort:") or " failed: " in line),
         "",
@@ -192,6 +202,14 @@ def _profile_run_dir(root: Path, base: str) -> Path | None:
     return root / base / ".cache" / "runs" / Path(profile).stem / "auto"
 
 
+def _add_order_reviews(summary: SystemSummary, name: str, reviews: list[dict[str, Any] | None]) -> None:
+    """Warnings of the check made just before orders were sent (live_common/order_guard.py)."""
+    found = list(dict.fromkeys(line for review in reviews for line in review_warnings(review)))
+    summary.checks += [f"{name}: {line}" for line in found[:MAX_ORDER_WARNINGS]]
+    if len(found) > MAX_ORDER_WARNINGS:
+        summary.checks.append(f"{name}: 주문 검사 경고 {len(found) - MAX_ORDER_WARNINGS}건 더 있음")
+
+
 def _stock_system(root: Path, *, name: str, base: str, log_name: str, start: datetime, end: datetime) -> SystemSummary:
     log_path = root / base / ".cache" / "logs" / log_name
     runs = split_runs(read_log_tail(log_path, start), "mode=live", start, end)
@@ -222,12 +240,17 @@ def _stock_system(root: Path, *, name: str, base: str, log_name: str, start: dat
                 summary.errors.append((run.when, title, ""))
                 if todo not in ("없음", "다음 실행도 실패하면 확인"):
                     summary.checks.append(f"{name}: {todo}")
+    if run_dir:
+        _add_order_reviews(summary, name, [
+            (_read_json(path) or {}).get("order_guard") for path in sorted(run_dir.glob("*_execution.json"))
+            if f"{start:%Y%m%d_%H%M%S}" <= path.name <= f"{end:%Y%m%d_%H%M%S}"
+        ])
     counts = summary.counts()
     if counts["uncertain"]:
         summary.checks.append(f"{name}: 접수 확인이 필요한 주문 {counts['uncertain']}건 (증권사 앱 확인)")
     state = _read_json(run_dir / "auto_state.json") if run_dir else None
     phase = str((state or {}).get("phase") or "")
-    if phase and phase != "idle":
+    if phase and phase not in {"idle", "done"}:
         summary.notes.append(f"진행 중 단계 {phase} · 다음 실행에서 이어서 처리")
     if (state or {}).get("interrupted_submission"):
         summary.checks.append(f"{name}: 이전 실행이 주문 도중 멈춤 (증권사 주문 내역 확인)")
@@ -267,30 +290,65 @@ def _utc_days(start: datetime, end: datetime) -> list[str]:
     return days
 
 
+def _futures_exchange_system(log_dir: Path, environment: str, name: str, start: datetime, end: datetime,
+                             hours: float, days: list[str]) -> SystemSummary:
+    """Hourly runs of one exchange account, read from <environment>_YYYY-MM-DD.log."""
+    runs: list[RunRecord] = []
+    for day in days:
+        runs += split_runs(read_log_tail(log_dir / f"{environment}_{day}.log", start), f"{environment} run", start, end)
+    for run in runs:
+        match = next((EXCHANGE_SUMMARY_RE.search(line) for line in run.lines if EXCHANGE_SUMMARY_RE.search(line)), None)
+        if match:
+            run.orders, run.filled, run.failed = (int(match.group(index)) for index in (1, 2, 3))
+    summary = SystemSummary(name=name, runs=runs, expected_runs=int(hours), hourly=True,
+                            log_name=f"{environment}_{days[-1]}.log", warn_codes=(2,))
+    _task_errors(summary, name)
+    if summary.counts()["failed"]:
+        summary.notes.append("체결 실패 주문은 실행 시 별도 알림으로 보냈습니다")
+    return summary
+
+
+def _futures_reviews(state_dir: Path, start: datetime, end: datetime) -> list[dict[str, Any]]:
+    path = state_dir / "order_guard.jsonl"
+    if not path.exists():
+        return []
+    reviews = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            review = json.loads(line)
+            when = datetime.fromisoformat(review["bar_open_utc"]).timestamp()
+        except (ValueError, KeyError, TypeError):
+            continue  # A half-written line must not stop the brief.
+        if start.timestamp() <= when <= end.timestamp():
+            reviews.append(review)
+    return reviews
+
+
 def _futures_system(root: Path, start: datetime, end: datetime, hours: float) -> list[SystemSummary]:
     log_dir = root / "data" / "futures" / "binance" / "live" / "logs"
     days = _utc_days(start, end)
-    demo_runs: list[RunRecord] = []
     paper_runs: list[RunRecord] = []
     for day in days:
-        demo_runs += split_runs(read_log_tail(log_dir / f"demo_{day}.log", start), "demo run", start, end)
         paper_runs += split_runs(read_log_tail(log_dir / f"paper_{day}.log", start), "paper run", start, end)
-    for run in demo_runs:
-        match = next((DEMO_SUMMARY_RE.search(line) for line in run.lines if DEMO_SUMMARY_RE.search(line)), None)
-        if match:
-            run.orders, run.filled, run.failed = (int(match.group(index)) for index in (1, 2, 3))
-    demo = SystemSummary(name="선물 데모", runs=demo_runs, expected_runs=int(hours), hourly=True,
-                         log_name=f"demo_{days[-1]}.log", warn_codes=(2,))
-    _task_errors(demo, "선물 데모")
-    if demo.counts()["failed"]:
-        demo.notes.append("체결 실패 주문은 실행 시 별도 알림으로 보냈습니다")
+    demo = _futures_exchange_system(log_dir, "demo", "선물 데모", start, end, hours, days)
     paper = SystemSummary(name="선물 페이퍼", runs=paper_runs, expected_runs=int(hours), hourly=True,
                           log_name=f"paper_{days[-1]}.log", has_orders=False)
     _task_errors(paper, "선물 페이퍼")
-    for state_dir in sorted((root / "data" / "futures" / "binance" / "live" / "exchange").glob("*")):
+    systems = [demo, paper]
+    # The real-money account runs from its own profile; it is listed once that profile exists.
+    live = None
+    if (root / "binance_futures_live" / "configs" / "live_profile.json").exists():
+        live = _futures_exchange_system(log_dir, "live", "선물 실계좌", start, end, hours, days)
+        systems.insert(0, live)
+    exchange_dir = root / "data" / "futures" / "binance" / "live" / "exchange"
+    for environment, summary in (("live", live), ("demo", demo)):
+        if summary:
+            _add_order_reviews(summary, summary.name, _futures_reviews(exchange_dir / environment, start, end))
+    for state_dir in sorted(exchange_dir.glob("*")):
         if (state_dir / "STOP").exists():
-            demo.checks.append(f"선물 데모: STOP 파일로 정지 중 ({state_dir.name}) · 의도한 정지인지 확인")
-    return [demo, paper]
+            summary, label = (live, "선물 실계좌") if state_dir.name == "live" and live else (demo, "선물 데모")
+            summary.checks.append(f"{label}: STOP 파일로 정지 중 ({state_dir.name}) · 의도한 정지인지 확인")
+    return systems
 
 
 def _cache_system(root: Path, *, name: str, base: str, log_name: str, start: datetime, end: datetime) -> SystemSummary:
@@ -428,6 +486,8 @@ def build_brief(
         *_futures_system(root, start, now, hours),
         _cache_system(root, name="국내 데이터 갱신", base="kr_stock_live", log_name="run_kr_stock_update_cache.log",
                       start=start, end=now),
+        _cache_system(root, name="국내 주식 데이터 갱신", base="kr_stock_live",
+                      log_name="run_kr_stock_update_cache_KR_Stock.log", start=start, end=now),
         _cache_system(root, name="미국 데이터 갱신", base="us_stock_live", log_name="run_us_stock_update_cache.log",
                       start=start, end=now),
     ]

@@ -7,6 +7,7 @@ import math
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any
 
 import numpy as np
@@ -51,6 +52,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--random-seed", type=int, default=42, help="Random seed")
     parser.add_argument("--start-date", help="Optional inclusive analysis start date")
     parser.add_argument("--end-date", help="Optional inclusive analysis end date")
+    parser.add_argument(
+        "--n-trials",
+        type=float,
+        help=(
+            "Number of trials behind the selection. Adds per-period deflated Sharpe columns "
+            "(variance of trial Sharpes taken as 1/T)."
+        ),
+    )
     parser.add_argument(
         "--out-dir",
         help=(
@@ -186,6 +195,55 @@ def _longest_drawdown_duration_bars(returns: np.ndarray) -> int:
     return longest_duration
 
 
+EULER_GAMMA = 0.5772156649015329
+
+
+def expected_max_sharpe(n_trials: float, sr_var: float) -> float:
+    """Bailey & Lopez de Prado expected maximum per-period Sharpe of n_trials null trials."""
+    if n_trials <= 1:
+        return 0.0
+    normal = NormalDist()
+    return math.sqrt(sr_var) * (
+        (1.0 - EULER_GAMMA) * normal.inv_cdf(1.0 - 1.0 / n_trials)
+        + EULER_GAMMA * normal.inv_cdf(1.0 - 1.0 / (n_trials * math.e))
+    )
+
+
+def deflated_sharpe_from_stats(
+    sr: float, t: int, skew: float, kurt: float, n_trials: float, sr_var: float | None = None
+) -> dict[str, float]:
+    """Deflated Sharpe ratio from per-period moments; kurt is non-excess (normal = 3).
+
+    sr_var is the variance of the trials' per-period Sharpe estimates; None uses 1/t.
+    """
+    if t < 2:
+        raise ValueError("Deflated Sharpe needs at least 2 observations")
+    variance = 1.0 / t if sr_var is None else float(sr_var)
+    sr0 = expected_max_sharpe(n_trials, variance)
+    scale = 1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr**2
+    if not scale > 0:
+        raise ValueError("Non-positive Sharpe standard error term")
+    dsr = NormalDist().cdf((sr - sr0) * math.sqrt(t - 1) / math.sqrt(scale))
+    return {"sr": sr, "sr0": sr0, "dsr": dsr, "t": int(t), "skew": skew, "kurt": kurt,
+            "n_trials": float(n_trials), "sr_var": variance}
+
+
+def deflated_sharpe(returns, n_trials: float, sr_var: float | None = None) -> dict[str, float]:
+    """Deflated Sharpe ratio of one per-period return series (all moments per period)."""
+    values = np.asarray(returns, dtype=float)
+    values = values[np.isfinite(values)]
+    if len(values) < 3:
+        raise ValueError("Deflated Sharpe needs at least 3 finite returns")
+    std = values.std(ddof=1)
+    if not std > 0:
+        raise ValueError("Deflated Sharpe needs non-constant returns")
+    centered = values - values.mean()
+    m2 = (centered**2).mean()
+    skew = float((centered**3).mean() / m2**1.5)
+    kurt = float((centered**4).mean() / m2**2)
+    return deflated_sharpe_from_stats(float(values.mean() / std), len(values), skew, kurt, n_trials, sr_var)
+
+
 def _observed_stats(aligned: pd.DataFrame, annualization_factor: int) -> dict[str, float]:
     strategy_returns = aligned["strategy"].pct_change().dropna().to_numpy(dtype=float)
     benchmark_returns = aligned["benchmark"].pct_change().dropna().to_numpy(dtype=float)
@@ -310,6 +368,16 @@ def main() -> int:
             "random_seed": candidate_seed,
         }
         row.update(_observed_stats(aligned, annualization_factor))
+        if args.n_trials is not None:
+            deflated = deflated_sharpe(returns["strategy"].to_numpy(dtype=float), args.n_trials)
+            row.update({
+                "DSR Trials": deflated["n_trials"],
+                "DSR Per-Period Sharpe": deflated["sr"],
+                "DSR Expected Max Sharpe": deflated["sr0"],
+                "DSR Skew": deflated["skew"],
+                "DSR Kurtosis": deflated["kurt"],
+                "Deflated Sharpe Probability": deflated["dsr"],
+            })
         row.update(
             compute_bootstrap_uncertainty(
                 returns,
@@ -365,6 +433,12 @@ def main() -> int:
         "candidates": metadata_candidates,
         "output_summary_csv": str(summary_path),
     }
+    if args.n_trials is not None:
+        metadata["n_trials"] = float(args.n_trials)
+        metadata["definitions"]["Deflated Sharpe Probability"] = (
+            "Bailey-Lopez de Prado DSR on per-period strategy returns; trial Sharpe variance 1/T, "
+            "kurtosis non-excess"
+        )
     (out_dir / "run_metadata.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2),
         encoding="utf-8",

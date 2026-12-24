@@ -19,7 +19,10 @@ if str(ROOT) not in sys.path:
 from lib.storage import replace_file  # noqa: E402
 
 DEFAULT_OUT_DIR = ROOT / "data" / "kr_stocks" / "raw"
-DEFAULT_INDEX_SYMBOLS = "KOSPI=^KS11,KOSDAQ=^KQ11"
+# KRX official closes (pykrx index codes, KRX login); "krx:" marks a KRX code, anything else is a
+# Yahoo ticker. Yahoo's ^KS11/^KQ11 differ from the official close on some days and miss others (DATA-036).
+DEFAULT_INDEX_SYMBOLS = "KOSPI=krx:1001,KOSDAQ=krx:2001"
+KRX_INDEX_PREFIX = "krx:"
 INDUSTRY_FREQUENCIES = {"monthly", "weekly", "daily"}
 
 MARCAP_COLUMNS = [
@@ -60,6 +63,21 @@ KRX_ADJUST_EVENTS_FILE = "krx_adjust_events.json"
 # ISIN -> KRX short code for listed and delisted stocks (KRX finder lists). The stock-dividend history
 # is keyed by ISIN; preferred-share short codes cannot be derived from the ISIN reliably.
 KRX_ISIN_MAP_FILE = "krx_isin_map.parquet"
+# KRX KIND listed-company list (업종·주요제품·상장일·홈페이지), one dated snapshot per collection day:
+# kind_listing/YYYYMMDD.parquet. It is the current state of currently listed companies only, so it is
+# not used by the cache or backtests (survivorship and look-ahead); the query export reads the latest one.
+KIND_LISTING_DIR = "kind_listing"
+KIND_LISTING_URL = "https://kind.krx.co.kr/corpgeneral/corpList.do?method=download&searchType=13"
+KIND_LISTING_MIN_ROWS = 2000
+KIND_LISTING_SOURCE_COLUMNS = {
+    "종목코드": "stock_code",
+    "회사명": "company_name",
+    "시장구분": "kind_market",
+    "업종": "kind_industry",
+    "주요제품": "main_products",
+    "상장일": "listing_date",
+    "홈페이지": "homepage",
+}
 KRX_PRICE_COLUMNS = [
     "Date",
     "Code",
@@ -158,7 +176,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--index-symbols",
         default=DEFAULT_INDEX_SYMBOLS,
-        help="Comma-separated index mapping such as KOSPI=^KS11,KOSDAQ=^KQ11.",
+        help=(
+            "Comma-separated index mapping NAME=SOURCE: krx:<pykrx index code> (KRX official close, "
+            "default KOSPI=krx:1001,KOSDAQ=krx:2001) or a Yahoo ticker such as ^KS11."
+        ),
+    )
+    parser.add_argument(
+        "--index-refetch-all",
+        action="store_true",
+        help=(
+            "Fetch the listed indices again from --start and replace their whole history (use once after "
+            "changing an index source); otherwise only the last --index-overlap-days are re-fetched."
+        ),
     )
     parser.add_argument(
         "--index-overlap-days",
@@ -219,6 +248,19 @@ def parse_args() -> argparse.Namespace:
             "finder lists) and exit. build_kr_stock_source_cache.py --include-total-return reads it to map "
             "dividend ISINs; refresh it together with the stock-dividend history."
         ),
+    )
+    parser.add_argument(
+        "--kind-listing-only",
+        action="store_true",
+        help=(
+            f"Only save today's KRX KIND listed-company list (industry, main products, listing date, homepage) "
+            f"to {KIND_LISTING_DIR}/YYYYMMDD.parquet and exit. Current listed companies only: not for backtests."
+        ),
+    )
+    parser.add_argument(
+        "--include-kind-listing",
+        action="store_true",
+        help=f"Also save today's KIND listed-company list ({KIND_LISTING_DIR}/YYYYMMDD.parquet) after the other steps.",
     )
     return parser.parse_args()
 
@@ -1001,6 +1043,59 @@ def replace_close_histories(
     return out.loc[:, sorted(out.columns)]
 
 
+def fetch_krx_index_price(
+    *,
+    symbols: dict[str, str],
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> pd.DataFrame:
+    """KRX official index closes through pykrx get_index_ohlcv_by_date; symbols {name: index code}."""
+    stock_module = _load_pykrx_stock()
+    series = []
+    for name, code in symbols.items():
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                data = stock_module.get_index_ohlcv_by_date(start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), code)
+        except Exception as exc:  # network/login failure: keep the existing history
+            print(f"warn: KRX index fetch failed name={name} code={code}: {exc}", file=sys.stderr)
+            continue
+        if data is None or data.empty or "종가" not in data.columns:
+            print(f"warn: KRX index fetch returned no close name={name} code={code}", file=sys.stderr)
+            continue
+        close = pd.to_numeric(data["종가"], errors="coerce")
+        close.index = pd.DatetimeIndex(pd.to_datetime(close.index).normalize(), name="Date")
+        close = close[close.gt(0)]
+        close.name = name
+        series.append(close)
+    if not series:
+        return pd.DataFrame(index=pd.DatetimeIndex([]), columns=sorted(symbols))
+    out = pd.concat(series, axis=1)
+    out = out[~out.index.duplicated(keep="last")].sort_index()
+    return out.reindex(columns=sorted(out.columns))
+
+
+def fetch_index_price(
+    *,
+    symbols: dict[str, str],
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> pd.DataFrame:
+    """Index closes by source: krx:<code> from KRX (pykrx), other tickers from Yahoo."""
+    krx = {name: ticker.removeprefix(KRX_INDEX_PREFIX) for name, ticker in symbols.items()
+           if ticker.startswith(KRX_INDEX_PREFIX)}
+    yahoo = {name: ticker for name, ticker in symbols.items() if not ticker.startswith(KRX_INDEX_PREFIX)}
+    parts = []
+    if krx:
+        parts.append(fetch_krx_index_price(symbols=krx, start=start, end=end))
+    if yahoo:
+        parts.append(fetch_yahoo_index_price(symbols=yahoo, start=start, end=end))
+    parts = [part for part in parts if not part.empty]
+    if not parts:
+        return pd.DataFrame(index=pd.DatetimeIndex([]), columns=sorted(symbols))
+    out = pd.concat(parts, axis=1).sort_index()
+    return out.reindex(columns=sorted(out.columns)).apply(pd.to_numeric, errors="coerce")
+
+
 def merge_index_price(existing: pd.DataFrame, fetched: pd.DataFrame) -> pd.DataFrame:
     if fetched.empty:
         return existing.copy()
@@ -1149,6 +1244,73 @@ def update_krx_isin_map(out_dir: Path, *, fetch_lists=None) -> dict:
         "path": str(path),
         "rows": int(len(frame)),
         "listing_status": {str(k): int(v) for k, v in frame["listing_status"].value_counts().items()},
+        "fetched_at": str(frame["fetched_at"].iloc[0]),
+    }
+    print("saved:", path, summary)
+    return summary
+
+
+def fetch_kind_listing(*, retries: int = 3, timeout: float = 60.0) -> str:
+    """Download the KIND listed-company list (an EUC-KR HTML table served as .xls) and return its text."""
+    import requests
+
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            response = requests.get(KIND_LISTING_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+            response.raise_for_status()
+            return response.content.decode("cp949")
+        except (requests.RequestException, UnicodeDecodeError) as exc:
+            last_error = exc
+            if attempt < retries:
+                time.sleep(2.0 * attempt)
+    raise RuntimeError(f"KIND listed-company list download failed after {retries} attempts: {last_error}")
+
+
+def parse_kind_listing(html_text: str, *, collected_at: pd.Timestamp) -> pd.DataFrame:
+    """KIND list table -> one row per stock code. Codes stay strings (zero-padded, alphanumeric kept)."""
+    tables = pd.read_html(io.StringIO(html_text), converters={"종목코드": str})
+    table = next((t for t in tables if set(KIND_LISTING_SOURCE_COLUMNS).issubset(t.columns)), None)
+    if table is None:
+        raise ValueError(f"KIND list has no table with columns {sorted(KIND_LISTING_SOURCE_COLUMNS)}")
+    out = table[list(KIND_LISTING_SOURCE_COLUMNS)].rename(columns=KIND_LISTING_SOURCE_COLUMNS)
+    codes = out["stock_code"].astype("string").str.strip()
+    if (codes.isna() | (codes == "")).any():
+        raise ValueError(f"KIND list has {int((codes.isna() | (codes == '')).sum())} rows without a stock code")
+    out["stock_code"] = codes.str.upper().str.zfill(6).astype(object)
+    bad = out.loc[~out["stock_code"].str.fullmatch(r"[0-9A-Z]{6}"), "stock_code"]
+    if not bad.empty:
+        raise ValueError(f"KIND list has {len(bad)} invalid stock codes, e.g. {bad.head(5).tolist()}")
+    duplicated = out.loc[out["stock_code"].duplicated(), "stock_code"]
+    if not duplicated.empty:
+        raise ValueError(f"KIND list has duplicate stock codes, e.g. {duplicated.head(5).tolist()}")
+    for column in ("company_name", "kind_market", "kind_industry", "main_products", "homepage"):
+        text = out[column].astype("string").str.strip()
+        out[column] = text.where(text.notna() & (text != ""), None).astype(object)
+    out["listing_date"] = pd.to_datetime(out["listing_date"], errors="coerce")
+    out["collected_date"] = collected_at.tz_localize(None).normalize() if collected_at.tz else collected_at.normalize()
+    out["fetched_at"] = collected_at.isoformat(timespec="seconds")
+    return out.sort_values("stock_code").reset_index(drop=True)
+
+
+def update_kind_listing(out_dir: Path, *, fetch=None, now_kst: pd.Timestamp | None = None,
+                        min_rows: int = KIND_LISTING_MIN_ROWS) -> dict:
+    """Save today's (KST) KIND list as kind_listing/YYYYMMDD.parquet. A short list writes nothing."""
+    now_kst = now_kst if now_kst is not None else pd.Timestamp.now(tz="Asia/Seoul")
+    frame = parse_kind_listing((fetch or fetch_kind_listing)(), collected_at=now_kst)
+    if len(frame) < min_rows:
+        raise RuntimeError(f"KIND list has {len(frame)} rows (< {min_rows}); nothing saved")
+    folder = out_dir / KIND_LISTING_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{now_kst:%Y%m%d}.parquet"
+    temp_path = path.with_name(path.name + ".tmp")
+    frame.to_parquet(temp_path, index=False)
+    replace_file(temp_path, path)
+    summary = {
+        "path": str(path),
+        "rows": int(len(frame)),
+        "kind_market": {str(k): int(v) for k, v in frame["kind_market"].value_counts().items()},
+        "main_products_filled": int(frame["main_products"].notna().sum()),
         "fetched_at": str(frame["fetched_at"].iloc[0]),
     }
     print("saved:", path, summary)
@@ -1568,16 +1730,24 @@ def update_index_price_cache(
     end: pd.Timestamp,
     symbols: dict[str, str],
     overlap_days: int,
+    refetch_all: bool = False,
 ) -> pd.DataFrame:
     path = out_dir / "index_price.parquet"
-    if path.exists():
+    if path.exists() and not refetch_all:
         existing = pd.read_parquet(path)
         existing.index = pd.to_datetime(existing.index).normalize()
         fetch_start = _previous_fetch_start(existing.index.max().normalize(), overlap_days)
     else:
-        existing = pd.DataFrame(index=pd.DatetimeIndex([]), columns=sorted(symbols))
+        existing = pd.read_parquet(path) if path.exists() else pd.DataFrame(index=pd.DatetimeIndex([]))
+        existing.index = pd.to_datetime(existing.index).normalize()
         fetch_start = start.normalize()
-    fetched = fetch_yahoo_index_price(symbols=symbols, start=fetch_start, end=end)
+    fetched = fetch_index_price(symbols=symbols, start=fetch_start, end=end)
+    if refetch_all:
+        # Replace the whole history of every index fetched now (old dates of another source would stay).
+        # Only columns that came back with values: a failed fetch keeps the stored history.
+        got = {str(c).upper() for c in fetched.dropna(axis=1, how="all").columns}
+        replaced = [column for column in existing.columns if str(column).upper() in got]
+        existing = existing.drop(columns=replaced)
     index_price = merge_index_price(existing, fetched)
     index_price.to_parquet(path)
     print(
@@ -1744,6 +1914,9 @@ def main() -> int:
     if args.krx_isin_map_only:
         update_krx_isin_map(out_dir)
         return 0
+    if args.kind_listing_only:
+        update_kind_listing(out_dir)
+        return 0
 
     if args.end:
         end = pd.Timestamp(args.end).normalize()
@@ -1774,6 +1947,7 @@ def main() -> int:
                 end=end,
                 symbols=_parse_index_symbols(args.index_symbols),
                 overlap_days=args.index_overlap_days,
+                refetch_all=args.index_refetch_all,
             )
         if args.include_industry:
             industry = update_industry_cache(
@@ -1825,6 +1999,9 @@ def main() -> int:
             return 2
         print("saved:", out_dir / "download_report.json")
         print("coverage:", report["code_coverage"])
+        if args.include_kind_listing:
+            # After the price checks: a KIND failure must not hide their result.
+            update_kind_listing(out_dir)
         return 0
 
     marcap = None
@@ -1864,6 +2041,7 @@ def main() -> int:
             end=end,
             symbols=_parse_index_symbols(args.index_symbols),
             overlap_days=args.index_overlap_days,
+            refetch_all=args.index_refetch_all,
         )
 
     if args.include_industry:
@@ -1893,6 +2071,8 @@ def main() -> int:
     )
     print("saved:", out_dir / "download_report.json")
     print("coverage:", report["code_coverage"])
+    if args.include_kind_listing:
+        update_kind_listing(out_dir)
     return 0
 
 

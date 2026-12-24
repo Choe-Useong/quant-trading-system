@@ -38,3 +38,12 @@ def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
 
+
+def snapshot_paths(out_dir: Path, profile_json: Path) -> dict[str, Path]:
+    out_dir = out_dir / profile_json.stem
+    return {
+        "summary_csv": out_dir / "account_equity_curve.csv",
+        "positions_csv": out_dir / "account_positions.csv",
+        "snapshots_jsonl": out_dir / "account_snapshots.jsonl",
+        "latest_json": out_dir / "latest_account_snapshot.json",
+    }

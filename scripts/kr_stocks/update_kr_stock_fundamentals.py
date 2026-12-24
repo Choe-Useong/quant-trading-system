@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -27,13 +29,24 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib.storage import replace_file
 from scripts.kr_stocks.dart_xbrl import (  # noqa: E402
+    ANNUAL_DURATION_DAYS,
     ANNUAL_REPORT_CODE,
+    FLOW_ITEM_COLUMNS,
+    INSTANT_ITEMS,
+    PERIODIC_REPORT_CODES,
+    Q1_REPORT_CODE,
+    QUARTER_DURATION_DAYS,
     XBRL_ITEM_COLUMNS,
+    YTD_DURATION_DAYS,
     annual_filing_versions,
     instance_from_zip,
+    linkbases_from_zip,
     multi_period_year_periods,
     parse_annual_instance,
+    parse_instance,
+    quarter_filing_versions,
 )
 
 DEFAULT_RAW_DIR = ROOT / "data" / "kr_stocks" / "raw"
@@ -44,6 +57,7 @@ DART_CORP_CODE_URL = "https://opendart.fss.or.kr/api/corpCode.xml"
 DART_COMPANY_URL = "https://opendart.fss.or.kr/api/company.json"
 DART_LIST_URL = "https://opendart.fss.or.kr/api/list.json"
 DART_XBRL_URL = "https://opendart.fss.or.kr/api/fnlttXbrl.xml"
+DART_MULTI_ACCOUNT_URL = "https://opendart.fss.or.kr/api/fnlttMultiAcnt.json"
 DATA_GO_SUMMARY_URL = (
     "https://apis.data.go.kr/1160100/service/"
     "GetFinaStatInfoService_V2/getSummFinaStat_V2"
@@ -71,8 +85,22 @@ STOCK_ISSUANCE_FILE = "fundamental_stock_issuance_disclosures.parquet"
 STOCK_DIVIDEND_FILE = "fundamental_stock_dividends.parquet"
 XBRL_VALUES_FILE = "fundamental_xbrl_values.parquet"
 XBRL_INSTANCE_DIR = "fundamental_xbrl_instances"
+# Label, calculation and presentation linkbases of each stored instance: one small zip
+# per filing (<rcept_no>.zip; an empty zip when the filing had none).
+XBRL_LINKBASE_DIR = "fundamental_xbrl_linkbases"
 REPORT_FILE = "fundamental_download_report.json"
+# A company without a periodic filing for this long before the newest one is treated as no longer filing.
+DISCLOSURE_INACTIVE_DAYS = 400
+# Report key: when each source was last downloaded ({source: ISO time}). The cache build
+# checks these so the disclosure list and the latest-value sources come from the same time
+# (DATA-028); live updates read the disclosure time to decide when a refresh is due.
+SOURCE_REFRESH_KEY = "source_refreshed_at"
+QUARTERLY_VALUES_FILE = "fundamental_quarterly_values.parquet"
 
+# The filing's comparative column (previous fiscal year, one year before basDt):
+# balance-sheet items at that date and flow items for that year (DATA-027).
+XBRL_PRIOR_COLUMNS = tuple(f"{column}_prior" for column in XBRL_ITEM_COLUMNS)
+XBRL_NUMBER_COLUMNS = (*XBRL_ITEM_COLUMNS, *XBRL_PRIOR_COLUMNS)
 XBRL_VALUE_COLUMNS = [
     "rcept_no",
     "corp_code",
@@ -83,7 +111,72 @@ XBRL_VALUE_COLUMNS = [
     "tags",
     "status",
     "fetched_at",
+    "prior_end",
+    *XBRL_PRIOR_COLUMNS,
 ]
+# Quarterly values: one row per filing (rcept_no) and statement (110 consolidated,
+# 120 separate). Flow items have the quarter's three months (_3m; empty for annual
+# reports) and the fiscal year to date (_ytd; the full year for annual reports);
+# balance-sheet items are the period-end values.
+# The filing's own comparative figures are kept with a _prior suffix: balance-sheet
+# items at the previous fiscal year end (prior_balance_date) and flow items for the
+# same period one year earlier (prior_period_end). They are what the filing itself
+# printed, so a unit error in the filing shows up in them too (DATA-027).
+QUARTERLY_FLOW_COLUMNS = tuple(
+    f"{column}{suffix}" for column in FLOW_ITEM_COLUMNS for suffix in ("_3m", "_ytd")
+)
+QUARTERLY_INSTANT_COLUMNS = tuple(column for column in XBRL_ITEM_COLUMNS if column in INSTANT_ITEMS)
+QUARTERLY_PRIOR_FLOW_COLUMNS = tuple(
+    f"{column}_prior{suffix}" for column in FLOW_ITEM_COLUMNS for suffix in ("_3m", "_ytd")
+)
+QUARTERLY_PRIOR_INSTANT_COLUMNS = tuple(f"{column}_prior" for column in QUARTERLY_INSTANT_COLUMNS)
+QUARTERLY_NUMBER_COLUMNS = (
+    *QUARTERLY_FLOW_COLUMNS,
+    *QUARTERLY_INSTANT_COLUMNS,
+    *QUARTERLY_PRIOR_FLOW_COLUMNS,
+    *QUARTERLY_PRIOR_INSTANT_COLUMNS,
+)
+QUARTERLY_VALUE_COLUMNS = [
+    "rcept_no",
+    "corp_code",
+    "stock_code",
+    "bsns_year",
+    "reprt_code",
+    "statement",
+    "period_start",
+    "period_end",
+    "prior_balance_date",
+    "prior_period_end",
+    "currency",
+    *QUARTERLY_NUMBER_COLUMNS,
+    "source",
+    "status",
+    "fetched_at",
+]
+# fnlttMultiAcnt responses as received, one file per business year and report code,
+# so the values file can be rebuilt without API calls (--reparse-xbrl).
+QUARTERLY_MULTI_RAW_DIR = "fundamental_quarterly_multi_raw"
+MULTI_RAW_COLUMNS = [
+    "rcept_no", "reprt_code", "bsns_year", "corp_code", "stock_code", "fs_div", "fs_nm",
+    "sj_div", "sj_nm", "account_nm", "thstrm_nm", "thstrm_dt", "thstrm_amount",
+    "thstrm_add_amount", "frmtrm_nm", "frmtrm_dt", "frmtrm_amount", "frmtrm_add_amount",
+    "bfefrmtrm_nm", "bfefrmtrm_dt", "bfefrmtrm_amount", "ord", "currency", "fetched_at",
+]
+QUARTERLY_START_YEAR = 2016  # fnlttMultiAcnt has no data before business year 2016
+MULTI_ACCOUNT_BATCH = 100  # corp_codes per fnlttMultiAcnt call (101 -> status 021)
+# fnlttMultiAcnt account_nm -> output item. 당기순이익(손실) appears twice per
+# statement with the same value; the first (lowest ord) is used.
+MULTI_ACCOUNT_ITEMS = {
+    "매출액": "fundamental_revenue",
+    "영업이익": "fundamental_operating_profit",
+    "법인세차감전 순이익": "fundamental_pretax_income",
+    "당기순이익(손실)": "fundamental_net_income",
+    "자산총계": "fundamental_total_assets",
+    "부채총계": "fundamental_total_liabilities",
+    "자본총계": "fundamental_total_equity",
+}
+STATEMENT_BY_FS_DIV = {"CFS": "110", "OFS": "120"}
+
 # Summary items whose absence on a final filing is worth an XBRL lookup.
 XBRL_FILL_SUMMARY_COLUMNS = {
     "enpBzopPft",
@@ -397,6 +490,44 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Re-parse stored XBRL instances (no API calls) before downloading.",
     )
+    parser.add_argument(
+        "--xbrl-linkbases-only",
+        action="store_true",
+        help=(
+            "Download only the label, calculation and presentation linkbases of stored XBRL "
+            "instances that have none yet (new XBRL downloads store them already)."
+        ),
+    )
+    parser.add_argument(
+        "--include-quarterly",
+        action="store_true",
+        help=(
+            "After the disclosure update, download quarterly, half-year and annual report "
+            "values (fnlttMultiAcnt, 2016+) and the XBRL of their other filing versions "
+            "into fundamental_quarterly_values.parquet. Annual files are not changed."
+        ),
+    )
+    parser.add_argument(
+        "--quarterly-only",
+        action="store_true",
+        help="Download only the quarterly values from the existing raw corp map and disclosures.",
+    )
+    parser.add_argument("--quarterly-start-year", type=int, default=QUARTERLY_START_YEAR)
+    parser.add_argument(
+        "--quarterly-end-year",
+        type=int,
+        default=0,
+        help="Last business year of quarterly values; 0 means the current year.",
+    )
+    parser.add_argument(
+        "--quarterly-refresh-years",
+        type=int,
+        default=2,
+        help=(
+            "Request the last N business years again for every company (late filings and "
+            "corrections); older years already stored are requested only for new companies."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -538,7 +669,7 @@ def _atomic_write_parquet(frame: pd.DataFrame, path: Path) -> None:
     temp_path = path.with_suffix(f"{path.suffix}.tmp")
     try:
         frame.to_parquet(temp_path, index=False)
-        temp_path.replace(path)
+        replace_file(temp_path, path)
     finally:
         if temp_path.exists():
             temp_path.unlink()
@@ -550,7 +681,7 @@ def _atomic_write_json(payload: dict, path: Path) -> None:
         temp_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        temp_path.replace(path)
+        replace_file(temp_path, path)
     finally:
         if temp_path.exists():
             temp_path.unlink()
@@ -732,6 +863,25 @@ def _fetch_stock_issuance_disclosures(
             f"outstanding={stats['outstanding_identity_failures']}"
         )
     return frame, expected_year_counts
+
+
+def _mark_source_refreshed(report: dict, *sources: str) -> None:
+    now = datetime.now().isoformat(timespec="seconds")
+    times = report.setdefault(SOURCE_REFRESH_KEY, {})
+    for source in sources:
+        times[source] = now
+
+
+def _record_source_time(raw_dir: Path, source: str) -> None:
+    """Record right after the source file is saved, so a run that fails later still
+    leaves the report matching the files on disk."""
+    report_path = raw_dir / REPORT_FILE
+    if report_path.exists():
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    else:
+        report = {"created_at": datetime.now().isoformat(timespec="seconds")}
+    _mark_source_refreshed(report, source)
+    _atomic_write_json(report, report_path)
 
 
 def _update_stock_issuance_report(
@@ -1035,15 +1185,40 @@ def _dart_payload_status(payload: bytes) -> str:
         return ""
 
 
+def _store_linkbases(linkbase_dir: Path | None, rcept_no: str, payload: bytes) -> None:
+    if linkbase_dir is None:
+        return
+    stored = linkbases_from_zip(payload)
+    if stored is None:
+        return
+    linkbase_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = linkbase_dir / f"{rcept_no}.zip.tmp"
+    try:
+        temp_path.write_bytes(stored)
+        replace_file(temp_path, linkbase_dir / f"{rcept_no}.zip")
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
 def _fetch_xbrl_instance(
-    client: HttpClient, key: str, rcept_no: str
+    client: HttpClient,
+    key: str,
+    rcept_no: str,
+    reprt_code: str = ANNUAL_REPORT_CODE,
+    *,
+    linkbase_dir: Path | None = None,
 ) -> tuple[str, bytes | None]:
+    """(status, instance) of a filing's fnlttXbrl zip; with linkbase_dir its linkbases are
+    stored there too (_store_linkbases)."""
     payload = client.get_bytes(
         DART_XBRL_URL,
-        {"crtfc_key": key, "rcept_no": rcept_no, "reprt_code": ANNUAL_REPORT_CODE},
+        {"crtfc_key": key, "rcept_no": rcept_no, "reprt_code": reprt_code},
     )
     if payload[:2] == b"PK":
         instance = instance_from_zip(payload)
+        if instance is not None:
+            _store_linkbases(linkbase_dir, rcept_no, payload)
         return ("ok", instance) if instance is not None else ("invalid_zip", None)
     status = _dart_payload_status(payload)
     if status == "020":
@@ -1065,17 +1240,22 @@ def _xbrl_rows(target: dict, status: str, instance: bytes | None, fetched_at: st
     }
     if status != "ok" or instance is None:
         return [{**base, "statement": "", "status": status}]
+    prior_end = _one_year_earlier(target["basDt"])
     try:
         parsed = parse_annual_instance(instance, target["basDt"])
+        prior = parse_annual_instance(instance, prior_end) if prior_end else {}
     except (ET.ParseError, ValueError):
         return [{**base, "statement": "", "status": "parse_error"}]
     if not parsed:
         return [{**base, "statement": "", "status": "no_statement"}]
     rows = []
     for statement, values in sorted(parsed.items()):
-        row = {**base, "statement": statement, "status": "ok"}
+        row = {**base, "statement": statement, "status": "ok", "prior_end": prior_end}
         for column in XBRL_ITEM_COLUMNS:
             row[column] = values[column][0] if column in values else None
+        prior_values = prior.get(statement, {})
+        for column in XBRL_ITEM_COLUMNS:
+            row[f"{column}_prior"] = prior_values[column][0] if column in prior_values else None
         row["tags"] = json.dumps(
             {column: tag for column, (_, tag) in values.items()}, sort_keys=True
         )
@@ -1086,7 +1266,7 @@ def _xbrl_rows(target: dict, status: str, instance: bytes | None, fetched_at: st
 def _normalize_xbrl_values(frame: pd.DataFrame) -> pd.DataFrame:
     out = frame.reindex(columns=XBRL_VALUE_COLUMNS).copy()
     for column in XBRL_VALUE_COLUMNS:
-        if column in XBRL_ITEM_COLUMNS:
+        if column in XBRL_NUMBER_COLUMNS:
             out[column] = pd.to_numeric(out[column], errors="coerce").astype("float64")
         else:
             out[column] = out[column].fillna("").astype(str)
@@ -1166,7 +1346,9 @@ def _update_xbrl_versions(
     def fetch(target: dict) -> list[dict] | None:
         if stop.is_set():
             return None
-        status, instance = _fetch_xbrl_instance(client, dart_key, target["rcept_no"])
+        status, instance = _fetch_xbrl_instance(
+            client, dart_key, target["rcept_no"], linkbase_dir=raw_dir / XBRL_LINKBASE_DIR
+        )
         if instance is not None:
             (instance_dir / f"{target['rcept_no']}.xbrl.gz").write_bytes(gzip.compress(instance))
         return _xbrl_rows(target, status, instance, datetime.now().isoformat(timespec="seconds"))
@@ -1214,6 +1396,85 @@ def _update_xbrl_versions(
     return stats
 
 
+def _linkbase_targets(raw_dir: Path) -> tuple[list[tuple[str, str]], dict[str, int]]:
+    """(rcept_no, reprt_code) of stored instances without stored linkbases. The report code
+    comes from the values files: annual XBRL values are 11011, quarterly XBRL rows carry it."""
+    instance_dir = raw_dir / XBRL_INSTANCE_DIR
+    linkbase_dir = raw_dir / XBRL_LINKBASE_DIR
+    codes: dict[str, str] = {}
+    quarterly_path = raw_dir / QUARTERLY_VALUES_FILE
+    if quarterly_path.exists():
+        quarterly = pd.read_parquet(quarterly_path, columns=["rcept_no", "reprt_code", "source"])
+        quarterly = quarterly[quarterly["source"].eq("xbrl")].drop_duplicates("rcept_no")
+        codes.update(zip(quarterly["rcept_no"].astype(str), quarterly["reprt_code"].astype(str), strict=True))
+    annual_path = raw_dir / XBRL_VALUES_FILE
+    if annual_path.exists():
+        for rcept_no in pd.read_parquet(annual_path, columns=["rcept_no"])["rcept_no"].astype(str).unique():
+            codes[rcept_no] = ANNUAL_REPORT_CODE
+    stored = {path.name[: -len(".xbrl.gz")] for path in instance_dir.glob("*.xbrl.gz")}
+    done = {path.stem for path in linkbase_dir.glob("*.zip")} if linkbase_dir.exists() else set()
+    pending = sorted(stored - done)
+    targets = [(rcept_no, codes[rcept_no]) for rcept_no in pending if rcept_no in codes]
+    stats = {"instances": len(stored), "done": len(stored & done), "pending": len(targets),
+             "pending_without_report_code": len(pending) - len(targets)}
+    return targets, stats
+
+
+def _update_xbrl_linkbases(*, client: HttpClient, dart_key: str, raw_dir: Path, workers: int) -> dict[str, object]:
+    """Download the linkbases of stored instances that have none yet (fnlttXbrl again; the
+    stored instance is not replaced). Stops at the request limit; the next run continues."""
+    targets, stats = _linkbase_targets(raw_dir)
+    print(f"xbrl linkbases: {stats}")
+    linkbase_dir = raw_dir / XBRL_LINKBASE_DIR
+    stop = Event()
+    counts = {"ok": 0, "not_zip": 0, "failed": 0}
+    stop_reason = ""
+
+    def fetch(target: tuple[str, str]) -> str:
+        if stop.is_set():
+            return "skipped"
+        rcept_no, reprt_code = target
+        payload = client.get_bytes(
+            DART_XBRL_URL, {"crtfc_key": dart_key, "rcept_no": rcept_no, "reprt_code": reprt_code}
+        )
+        if payload[:2] != b"PK":
+            if _dart_payload_status(payload) == "020":
+                raise OpenDartLimitReached("OpenDART request limit exceeded (status 020)")
+            return "not_zip"
+        _store_linkbases(linkbase_dir, rcept_no, payload)
+        return "ok"
+
+    completed = 0
+    with ThreadPoolExecutor(max_workers=max(int(workers), 1)) as executor:
+        futures = [executor.submit(fetch, target) for target in targets]
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+            except OpenDartLimitReached as exc:
+                stop.set()
+                stop_reason = str(exc)
+                continue
+            except RuntimeError as exc:
+                if "request limit reached" in str(exc):
+                    stop.set()
+                    stop_reason = str(exc)
+                    continue
+                counts["failed"] += 1
+                print(f"xbrl linkbase fetch failed (retried next run): {exc}")
+                continue
+            if result not in counts:
+                continue
+            counts[result] += 1
+            completed += 1
+            if completed % 500 == 0:
+                print(f"xbrl linkbases: {completed}/{len(targets)} {counts}")
+    _, after = _linkbase_targets(raw_dir)
+    stats = {**stats, **{f"fetched_{key}": value for key, value in counts.items()},
+             "pending_after": after["pending"], "stop_reason": stop_reason}
+    print(f"xbrl linkbases done: {stats}")
+    return stats
+
+
 def _update_xbrl_report(*, raw_dir: Path, stats: dict, request_count: int) -> None:
     report_path = raw_dir / REPORT_FILE
     if report_path.exists():
@@ -1221,10 +1482,557 @@ def _update_xbrl_report(*, raw_dir: Path, stats: dict, request_count: int) -> No
     else:
         report = {"created_at": datetime.now().isoformat(timespec="seconds")}
     report["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    # Complete only when every version in the current disclosure list was fetched.
+    if int(stats.get("targets_pending", 1)) == 0:
+        _mark_source_refreshed(report, "xbrl_versions")
     report["xbrl_versions"] = {**stats, "api_requests_this_run": int(request_count)}
     outputs = report.setdefault("outputs", {})
     outputs["xbrl_values"] = str(raw_dir / XBRL_VALUES_FILE)
     outputs["xbrl_instances"] = str(raw_dir / XBRL_INSTANCE_DIR)
+    _atomic_write_json(report, report_path)
+
+
+_DATE_PATTERN = re.compile(r"(\d{4})\.(\d{2})\.(\d{2})")
+
+
+def _amount(value: object) -> float:
+    text = str(value if value is not None else "").replace(",", "").strip()
+    if text in {"", "-"}:
+        return float("nan")
+    try:
+        return float(text)
+    except ValueError:
+        return float("nan")
+
+
+def _period_dates(text: object) -> tuple[str, str]:
+    """(start, end) as YYYYMMDD from thstrm_dt ("YYYY.MM.DD 현재" has no start)."""
+    dates = ["".join(parts) for parts in _DATE_PATTERN.findall(str(text or ""))]
+    if not dates:
+        return "", ""
+    if len(dates) == 1:
+        return "", dates[0]
+    return dates[0], dates[-1]
+
+
+def _account_order(record: dict) -> int:
+    try:
+        return int(str(record.get("ord") or "").strip())
+    except ValueError:
+        return 1_000_000
+
+
+def _multi_account_values(records: list[dict], fetched_at: str) -> pd.DataFrame:
+    """fnlttMultiAcnt rows -> QUARTERLY_VALUE_COLUMNS rows (one per filing and statement).
+
+    Quarterly reports: thstrm_amount is the quarter's three months and
+    thstrm_add_amount the fiscal year to date (Q1 without it uses the quarter).
+    Annual reports: thstrm_amount is the full year (_ytd); _3m stays empty.
+    period_end comes from the balance sheet date; an income-statement end on
+    another date marks the row status "period_mismatch".
+    The frmtrm_* fields (the filing's comparative column) fill the _prior columns
+    the same way: balance sheet at the previous fiscal year end, flow items for
+    the same period one year earlier. fetched_at of a record (raw rebuild) wins.
+    """
+    rows: dict[tuple[str, str], dict] = {}
+    ordered = sorted(
+        records,
+        key=lambda record: (
+            str(record.get("rcept_no") or ""),
+            str(record.get("fs_div") or ""),
+            _account_order(record),
+        ),
+    )
+    for record in ordered:
+        statement = STATEMENT_BY_FS_DIV.get(str(record.get("fs_div") or "").strip())
+        item = MULTI_ACCOUNT_ITEMS.get(str(record.get("account_nm") or "").strip())
+        rcept_no = str(record.get("rcept_no") or "").strip()
+        if statement is None or item is None or not rcept_no:
+            continue
+        code = str(record.get("reprt_code") or "").strip()
+        row = rows.get((rcept_no, statement))
+        if row is None:
+            row = {
+                "rcept_no": rcept_no,
+                "corp_code": str(record.get("corp_code") or "").strip(),
+                "stock_code": str(record.get("stock_code") or "").strip(),
+                "bsns_year": str(record.get("bsns_year") or "").strip(),
+                "reprt_code": code,
+                "statement": statement,
+                "period_start": "",
+                "period_end": "",
+                "prior_balance_date": "",
+                "prior_period_end": "",
+                "currency": str(record.get("currency") or "").strip(),
+                "source": "multi_acnt",
+                "status": "ok",
+                "fetched_at": str(record.get("fetched_at") or fetched_at),
+                "_seen": set(),
+            }
+            rows[(rcept_no, statement)] = row
+        if item in row["_seen"]:
+            continue
+        row["_seen"].add(item)
+        start, end = _period_dates(record.get("thstrm_dt"))
+        amount = _amount(record.get("thstrm_amount"))
+        prior_end = _period_dates(record.get("frmtrm_dt"))[1]
+        prior = _amount(record.get("frmtrm_amount"))
+        if item in INSTANT_ITEMS:
+            row[item] = amount
+            row[f"{item}_prior"] = prior
+            if end and not row["period_end"]:
+                row["period_end"] = end
+            if prior_end and not row["prior_balance_date"]:
+                row["prior_balance_date"] = prior_end
+            continue
+        if code == ANNUAL_REPORT_CODE:
+            row[f"{item}_3m"] = float("nan")
+            row[f"{item}_ytd"] = amount
+            row[f"{item}_prior_3m"] = float("nan")
+            row[f"{item}_prior_ytd"] = prior
+        else:
+            year_to_date = _amount(record.get("thstrm_add_amount"))
+            prior_to_date = _amount(record.get("frmtrm_add_amount"))
+            if code == Q1_REPORT_CODE:
+                year_to_date = amount if math.isnan(year_to_date) else year_to_date
+                prior_to_date = prior if math.isnan(prior_to_date) else prior_to_date
+            row[f"{item}_3m"] = amount
+            row[f"{item}_ytd"] = year_to_date
+            row[f"{item}_prior_3m"] = prior
+            row[f"{item}_prior_ytd"] = prior_to_date
+        if prior_end and not row["prior_period_end"]:
+            row["prior_period_end"] = prior_end
+        if start and not row["period_start"]:
+            row["period_start"] = start
+        if end:
+            if not row["period_end"]:
+                row["period_end"] = end
+            elif row["period_end"] != end:
+                row["status"] = "period_mismatch"
+    for row in rows.values():
+        row.pop("_seen")
+    return _normalize_quarterly_values(pd.DataFrame(list(rows.values())))
+
+
+def _normalize_quarterly_values(frame: pd.DataFrame) -> pd.DataFrame:
+    out = frame.reindex(columns=QUARTERLY_VALUE_COLUMNS).copy()
+    for column in QUARTERLY_VALUE_COLUMNS:
+        if column in QUARTERLY_NUMBER_COLUMNS:
+            out[column] = pd.to_numeric(out[column], errors="coerce").astype("float64")
+        else:
+            out[column] = out[column].fillna("").astype(str)
+    out = out.drop_duplicates(["rcept_no", "statement"], keep="last")
+    return out.sort_values(["corp_code", "period_end", "rcept_no", "statement"]).reset_index(drop=True)
+
+
+def _replace_quarterly_rows(existing: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
+    """existing with every filing in new replaced by new's rows."""
+    if new.empty:
+        return existing
+    kept = existing[~existing["rcept_no"].isin(set(new["rcept_no"]))]
+    return _normalize_quarterly_values(pd.concat([kept, new], ignore_index=True))
+
+
+def _fetch_multi_accounts(
+    client: HttpClient, key: str, corp_codes: list[str], bsns_year: int, reprt_code: str
+) -> list[dict]:
+    payload = client.get_json(
+        DART_MULTI_ACCOUNT_URL,
+        {
+            "crtfc_key": key,
+            "corp_code": ",".join(corp_codes),
+            "bsns_year": str(bsns_year),
+            "reprt_code": reprt_code,
+        },
+    )
+    status = str(payload.get("status", ""))
+    if status == "000":
+        return list(payload.get("list") or [])
+    if status == "013":
+        return []
+    if status == "020":
+        raise OpenDartLimitReached("OpenDART request limit exceeded (status 020)")
+    raise RuntimeError(f"OpenDART fnlttMultiAcnt status {status or 'unknown'}: {payload.get('message')}")
+
+
+def _multi_account_plan(
+    corp_codes: list[str],
+    existing: pd.DataFrame,
+    *,
+    start_year: int,
+    end_year: int,
+    refresh_years: int,
+) -> list[tuple[int, str, list[str]]]:
+    """(business year, report code, corp_codes) groups to request.
+
+    Years in the last refresh_years and (year, report) pairs not stored yet are
+    requested for every company; older stored pairs only for companies with no
+    stored fnlttMultiAcnt row (newly mapped companies).
+    """
+    multi = existing[existing["source"].eq("multi_acnt")]
+    stored = set(zip(multi["bsns_year"], multi["reprt_code"]))
+    new_corps = sorted(set(corp_codes) - set(multi["corp_code"]))
+    refresh_from = end_year - max(int(refresh_years), 0) + 1
+    plan = []
+    for year in range(start_year, end_year + 1):
+        for code in PERIODIC_REPORT_CODES:
+            full = year >= refresh_from or (str(year), code) not in stored
+            corps = sorted(corp_codes) if full else new_corps
+            if corps:
+                plan.append((year, code, corps))
+    return plan
+
+
+def _quarterly_xbrl_targets(values: pd.DataFrame, disclosures: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Quarterly and half-year filings of periods with fnlttMultiAcnt values whose own
+    values are not stored yet (earlier versions and corrections filed after the fetch).
+
+    The period (report code, period end, currency) comes from the fnlttMultiAcnt row
+    of the same company and period end month.
+    """
+    versions = quarter_filing_versions(disclosures)
+    multi = values[
+        values["source"].eq("multi_acnt")
+        & values["status"].eq("ok")
+        & values["reprt_code"].ne(ANNUAL_REPORT_CODE)
+    ].drop_duplicates("rcept_no")
+    periods = versions[["rcept_no", "corp_code", "period_ym"]].merge(
+        multi[["rcept_no", "stock_code", "bsns_year", "reprt_code", "period_start", "period_end", "currency"]],
+        on="rcept_no",
+        how="inner",
+    )
+    matched = periods["period_end"].str.slice(0, 6).eq(periods["period_ym"])
+    periods = periods[matched].drop_duplicates(["corp_code", "period_ym"], keep="last")
+    candidates = versions.merge(
+        periods.drop(columns="rcept_no"), on=["corp_code", "period_ym"], how="inner"
+    )
+    stored = set(values["rcept_no"])
+    targets = candidates[~candidates["rcept_no"].isin(stored)].copy()
+    targets["reason"] = targets["is_final"].map({False: "earlier_version", True: "newer_final"})
+    stats = {
+        "multi_quarter_filings": len(multi),
+        "multi_without_disclosure": int((~multi["rcept_no"].isin(set(versions["rcept_no"]))).sum()),
+        "multi_period_month_mismatch": int((~matched).sum()),
+    }
+    columns = [
+        "rcept_no", "corp_code", "stock_code", "bsns_year", "reprt_code",
+        "period_start", "period_end", "currency", "reason",
+    ]
+    return targets[columns].reset_index(drop=True), stats
+
+
+def _one_year_earlier(date: str) -> str:
+    """YYYYMMDD one year earlier (Feb 29 -> Feb 28); "" for an empty or bad date."""
+    try:
+        stamp = pd.Timestamp(date)
+    except (ValueError, TypeError):
+        return ""
+    if pd.isna(stamp):
+        return ""
+    if stamp.month == 2 and stamp.day == 29:
+        stamp = stamp - pd.Timedelta(days=1)
+    return stamp.replace(year=stamp.year - 1).strftime("%Y%m%d")
+
+
+def _prior_balance_date(period_start: str) -> str:
+    """Previous fiscal year end: the day before the fiscal year start."""
+    try:
+        stamp = pd.Timestamp(period_start)
+    except (ValueError, TypeError):
+        return ""
+    return "" if pd.isna(stamp) else (stamp - pd.Timedelta(days=1)).strftime("%Y%m%d")
+
+
+def _quarterly_xbrl_rows(target: dict, status: str, instance: bytes | None, fetched_at: str) -> list[dict]:
+    """Rows of one quarterly or half-year filing read from its XBRL instance.
+
+    Comparative figures come from the same instance: balance-sheet items dated the
+    previous fiscal year end and flow items for the period ending one year earlier.
+    """
+    base = {
+        column: target[column]
+        for column in (
+            "rcept_no", "corp_code", "stock_code", "bsns_year", "reprt_code",
+            "period_start", "period_end", "currency",
+        )
+    }
+    base.update(
+        {
+            "prior_balance_date": _prior_balance_date(target["period_start"]),
+            "prior_period_end": _one_year_earlier(target["period_end"]),
+            "source": "xbrl",
+            "fetched_at": fetched_at,
+        }
+    )
+    if status != "ok" or instance is None:
+        return [{**base, "statement": "", "status": status}]
+    ytd_days = YTD_DURATION_DAYS.get(target["reprt_code"])
+    try:
+        if ytd_days is None:
+            raise KeyError(target["reprt_code"])
+        quarter = parse_instance(instance, target["period_end"], QUARTER_DURATION_DAYS)
+        year_to_date = parse_instance(instance, target["period_end"], ytd_days)
+        prior_quarter = prior_to_date = prior_balance = {}
+        if base["prior_period_end"]:
+            prior_quarter = parse_instance(instance, base["prior_period_end"], QUARTER_DURATION_DAYS)
+            prior_to_date = parse_instance(instance, base["prior_period_end"], ytd_days)
+        if base["prior_balance_date"]:
+            prior_balance = parse_instance(instance, base["prior_balance_date"], ANNUAL_DURATION_DAYS)
+    except (ET.ParseError, ValueError, KeyError):
+        return [{**base, "statement": "", "status": "parse_error"}]
+    statements = sorted(set(quarter) | set(year_to_date))
+    if not statements:
+        return [{**base, "statement": "", "status": "no_statement"}]
+
+    def value(parsed: dict, statement: str, column: str) -> float | None:
+        items = parsed.get(statement, {})
+        return items[column][0] if column in items else None
+
+    rows = []
+    for statement in statements:
+        row = {**base, "statement": statement, "status": "ok"}
+        for column in FLOW_ITEM_COLUMNS:
+            row[f"{column}_3m"] = value(quarter, statement, column)
+            row[f"{column}_ytd"] = value(year_to_date, statement, column)
+            row[f"{column}_prior_3m"] = value(prior_quarter, statement, column)
+            row[f"{column}_prior_ytd"] = value(prior_to_date, statement, column)
+        for column in QUARTERLY_INSTANT_COLUMNS:
+            current = value(year_to_date, statement, column)
+            row[column] = current if current is not None else value(quarter, statement, column)
+            row[f"{column}_prior"] = value(prior_balance, statement, column)
+        rows.append(row)
+    return rows
+
+
+def _multi_raw_frame(records: list[dict], fetched_at: str) -> pd.DataFrame:
+    frame = pd.DataFrame(records).reindex(columns=MULTI_RAW_COLUMNS)
+    frame["fetched_at"] = frame["fetched_at"].fillna(fetched_at)
+    return frame.fillna("").astype(str)
+
+
+def _store_multi_raw(path: Path, new: pd.DataFrame) -> None:
+    """Keep every filing already stored for this (year, report) unless new has it again."""
+    if path.exists() and not new.empty:
+        old = pd.read_parquet(path)
+        new = pd.concat([old[~old["rcept_no"].isin(set(new["rcept_no"]))], new], ignore_index=True)
+    elif path.exists():
+        return
+    new = new.sort_values(["corp_code", "rcept_no", "fs_div", "sj_div", "ord"], kind="mergesort")
+    _atomic_write_parquet(new.reset_index(drop=True), path)
+
+
+def _rebuild_multi_values(values: pd.DataFrame, raw_multi_dir: Path) -> tuple[pd.DataFrame, int]:
+    """values with the fnlttMultiAcnt rows rebuilt from the stored raw responses."""
+    rebuilt = 0
+    for path in sorted(raw_multi_dir.glob("*.parquet")):
+        raw = pd.read_parquet(path)
+        values = _replace_quarterly_rows(values, _multi_account_values(raw.to_dict("records"), ""))
+        rebuilt += int(raw["rcept_no"].nunique())
+    return values, rebuilt
+
+
+def _quarterly_stats(values: pd.DataFrame, targets: pd.DataFrame, target_stats: dict) -> dict[str, object]:
+    multi = values[values["source"].eq("multi_acnt")]
+    per_filing = values.drop_duplicates("rcept_no")
+    xbrl = per_filing[per_filing["source"].eq("xbrl")]
+    years = sorted(set(multi["bsns_year"]) - {""})
+    return {
+        "rows": len(values),
+        "filings": int(per_filing["rcept_no"].nunique()),
+        "companies": int(values["corp_code"].nunique()),
+        "multi_filings_by_report_code": {
+            str(key): int(count)
+            for key, count in multi.drop_duplicates("rcept_no")["reprt_code"].value_counts().sort_index().items()
+        },
+        "multi_business_years": [years[0], years[-1]] if years else [],
+        "multi_period_mismatch_rows": int(multi["status"].eq("period_mismatch").sum()),
+        "rows_with_prior_balance": int(values["fundamental_total_assets_prior"].notna().sum()),
+        "non_krw_filings": int(per_filing["currency"].ne("KRW").sum()),
+        "xbrl_filings_by_status": {str(key): int(count) for key, count in xbrl["status"].value_counts().items()},
+        "xbrl_targets_pending": len(targets),
+        "xbrl_targets_pending_by_reason": {
+            str(key): int(count) for key, count in targets["reason"].value_counts().items()
+        },
+        **target_stats,
+    }
+
+
+def _update_quarterly_values(
+    *,
+    client: HttpClient,
+    xbrl_client: HttpClient,
+    dart_key: str,
+    raw_dir: Path,
+    corp_map: pd.DataFrame,
+    disclosures: pd.DataFrame,
+    start_year: int,
+    end_year: int,
+    refresh_years: int,
+    workers: int,
+    checkpoint_every: int,
+    reparse: bool,
+) -> dict[str, object]:
+    """Quarterly, half-year and annual report values for every mapped company.
+
+    1. fnlttMultiAcnt (100 companies per call) gives the values of the filing that is
+       current when requested. A (year, report) group is saved only when all its calls
+       succeed, so an interrupted group is requested again on the next run.
+    2. Quarterly and half-year filings of the same periods without stored values
+       (original filings before a correction, corrections filed later) are read from
+       their XBRL (fnlttXbrl), so each version keeps its own values and filing date.
+    """
+    values_path = raw_dir / QUARTERLY_VALUES_FILE
+    instance_dir = raw_dir / XBRL_INSTANCE_DIR
+    instance_dir.mkdir(parents=True, exist_ok=True)
+    raw_multi_dir = raw_dir / QUARTERLY_MULTI_RAW_DIR
+    raw_multi_dir.mkdir(parents=True, exist_ok=True)
+    values = (
+        _normalize_quarterly_values(pd.read_parquet(values_path))
+        if values_path.exists()
+        else _normalize_quarterly_values(pd.DataFrame(columns=QUARTERLY_VALUE_COLUMNS))
+    )
+    # Retry XBRL filings that ended with a transient error.
+    values = values[values["source"].eq("multi_acnt") | values["status"].isin(XBRL_FINAL_STATUSES)]
+    corp_codes = sorted(set(corp_map["corp_code"].fillna("").astype(str).str.strip()) - {""})
+    plan = _multi_account_plan(
+        corp_codes, values, start_year=start_year, end_year=end_year, refresh_years=refresh_years
+    )
+    print(f"quarterly fnlttMultiAcnt groups: {len(plan)} companies: {len(corp_codes)}")
+
+    stop_reason = ""
+    failed_groups: list[str] = []
+    done_groups = 0
+    with ThreadPoolExecutor(max_workers=max(int(workers), 1)) as executor:
+        for year, code, corps in plan:
+            if stop_reason:
+                break
+            batches = [corps[i : i + MULTI_ACCOUNT_BATCH] for i in range(0, len(corps), MULTI_ACCOUNT_BATCH)]
+            futures = [executor.submit(_fetch_multi_accounts, client, dart_key, batch, year, code) for batch in batches]
+            records: list[dict] = []
+            failed = False
+            for future in as_completed(futures):
+                try:
+                    records.extend(future.result())
+                except OpenDartLimitReached as exc:
+                    stop_reason = str(exc)
+                    failed = True
+                except RuntimeError as exc:
+                    if "request limit reached" in str(exc):
+                        stop_reason = str(exc)
+                    else:
+                        print(f"fnlttMultiAcnt {year} {code} failed (retried next run): {exc}")
+                    failed = True
+            if failed:
+                failed_groups.append(f"{year}-{code}")
+                continue
+            raw = _multi_raw_frame(records, datetime.now().isoformat(timespec="seconds"))
+            _store_multi_raw(raw_multi_dir / f"{year}_{code}.parquet", raw)
+            values = _replace_quarterly_rows(values, _multi_account_values(raw.to_dict("records"), ""))
+            _atomic_write_parquet(values, values_path)
+            done_groups += 1
+            print(f"quarterly {year} {code}: companies={len(corps)} rows={len(records)} saved filings={values['rcept_no'].nunique()}")
+
+    if reparse:
+        values, rebuilt = _rebuild_multi_values(values, raw_multi_dir)
+        print(f"quarterly fnlttMultiAcnt rebuilt filings: {rebuilt}")
+        stored = values[values["source"].eq("xbrl")].drop_duplicates("rcept_no")
+        reparsed: list[dict] = []
+        for target in stored.to_dict("records"):
+            path = instance_dir / f"{target['rcept_no']}.xbrl.gz"
+            if path.exists():
+                reparsed.extend(
+                    _quarterly_xbrl_rows(target, "ok", gzip.decompress(path.read_bytes()), "reparsed")
+                )
+        values = _replace_quarterly_rows(values, _normalize_quarterly_values(pd.DataFrame(reparsed)))
+        _atomic_write_parquet(values, values_path)
+        print(f"quarterly xbrl reparsed filings: {len({row['rcept_no'] for row in reparsed})}")
+
+    targets, target_stats = _quarterly_xbrl_targets(values, disclosures)
+    print(f"quarterly xbrl targets: {len(targets)}")
+    new_rows: list[dict] = []
+    completed = 0
+    if not stop_reason and not targets.empty:
+        stop = Event()
+        rows_lock = Lock()
+
+        def fetch(target: dict) -> list[dict] | None:
+            if stop.is_set():
+                return None
+            status, instance = _fetch_xbrl_instance(
+                xbrl_client, dart_key, target["rcept_no"], target["reprt_code"],
+                linkbase_dir=raw_dir / XBRL_LINKBASE_DIR,
+            )
+            if instance is not None:
+                (instance_dir / f"{target['rcept_no']}.xbrl.gz").write_bytes(gzip.compress(instance))
+            return _quarterly_xbrl_rows(target, status, instance, datetime.now().isoformat(timespec="seconds"))
+
+        def checkpoint() -> pd.DataFrame:
+            with rows_lock:
+                frame = _normalize_quarterly_values(pd.DataFrame(new_rows))
+            merged = _replace_quarterly_rows(values, frame)
+            _atomic_write_parquet(merged, values_path)
+            return merged
+
+        with ThreadPoolExecutor(max_workers=max(int(workers), 1)) as executor:
+            futures = [executor.submit(fetch, target) for target in targets.to_dict("records")]
+            for future in as_completed(futures):
+                try:
+                    rows = future.result()
+                except OpenDartLimitReached as exc:
+                    stop.set()
+                    stop_reason = str(exc)
+                    continue
+                except RuntimeError as exc:
+                    if "request limit reached" in str(exc):
+                        stop.set()
+                        stop_reason = str(exc)
+                        continue
+                    print(f"quarterly xbrl fetch failed (retried next run): {exc}")
+                    continue
+                if rows is None:
+                    continue
+                with rows_lock:
+                    new_rows.extend(rows)
+                completed += 1
+                if checkpoint_every > 0 and completed % checkpoint_every == 0:
+                    checkpoint()
+                    print(f"quarterly xbrl checkpoint: {completed}/{len(targets)}")
+        values = checkpoint()
+        targets, target_stats = _quarterly_xbrl_targets(values, disclosures)
+
+    stats = _quarterly_stats(values, targets, target_stats)
+    stats.update(
+        {
+            "multi_groups_planned": len(plan),
+            "multi_groups_saved_this_run": done_groups,
+            "multi_groups_failed_this_run": failed_groups,
+            "xbrl_fetched_this_run": completed,
+            "stop_reason": stop_reason,
+        }
+    )
+    print(f"saved: {values_path} filings={values['rcept_no'].nunique()}")
+    print("quarterly:", stats)
+    return stats
+
+
+def _update_quarterly_report(*, raw_dir: Path, stats: dict, request_count: int) -> None:
+    report_path = raw_dir / REPORT_FILE
+    if report_path.exists():
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    else:
+        report = {"created_at": datetime.now().isoformat(timespec="seconds")}
+    report["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    # Complete only when every group was saved and every filing in the current list has values.
+    if (
+        not stats.get("stop_reason")
+        and not stats.get("multi_groups_failed_this_run")
+        and int(stats.get("xbrl_targets_pending", 1)) == 0
+    ):
+        _mark_source_refreshed(report, "quarterly")
+    report["quarterly"] = {**stats, "api_requests_this_run": int(request_count)}
+    outputs = report.setdefault("outputs", {})
+    outputs["quarterly_values"] = str(raw_dir / QUARTERLY_VALUES_FILE)
+    outputs["quarterly_multi_raw"] = str(raw_dir / QUARTERLY_MULTI_RAW_DIR)
     _atomic_write_json(report, report_path)
 
 
@@ -1590,6 +2398,32 @@ def _fetch_initial_disclosures(
             if completed % 100 == 0 or completed == len(futures):
                 print(f"OpenDART disclosure progress: {completed}/{len(futures)}")
     return _normalize_disclosures(pd.DataFrame(rows))
+
+
+def _disclosure_fetch_start(
+    existing: pd.DataFrame,
+    corp_codes: set[str],
+    *,
+    start_year: int,
+    overlap_days: int,
+) -> pd.Timestamp:
+    """Start date of the market-wide disclosure refresh.
+
+    The base is the earliest last filing among this run's companies, so a run over a few
+    companies cannot move the start past the gap of the others. Companies whose last filing is
+    more than DISCLOSURE_INACTIVE_DAYS before the newest one are treated as no longer filing
+    (delisted) and ignored; a list left unrefreshed for longer than that is not recovered.
+    """
+    floor = pd.Timestamp(f"{start_year}-01-01")
+    if existing.empty:
+        return floor
+    dates = pd.to_datetime(existing["rcept_dt"], format="%Y%m%d", errors="coerce")
+    latest = dates.groupby(existing["corp_code"].astype(str)).max().dropna()
+    latest = latest[latest.index.isin(corp_codes)]
+    if latest.empty:
+        return floor
+    active = latest[latest >= latest.max() - pd.Timedelta(days=DISCLOSURE_INACTIVE_DAYS)]
+    return max(floor, active.min() - pd.Timedelta(days=max(int(overlap_days), 0)))
 
 
 def _iter_date_windows(start: pd.Timestamp, end: pd.Timestamp, days: int = 90):
@@ -1986,9 +2820,14 @@ def _write_report(
     data_go_request_count: int,
 ) -> None:
     mapped_crnos = set(corp_map["jurir_no"].astype(str)) - {""}
+    report_path = raw_dir / REPORT_FILE
+    now = datetime.now().isoformat(timespec="seconds")
+    # This report replaces the old one; keep the other sources' refresh times.
+    previous = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
     financial_crnos = set(summary["crno"].astype(str)) - {""}
     report = {
-        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "created_at": now,
+        SOURCE_REFRESH_KEY: dict(previous.get(SOURCE_REFRESH_KEY) or {}),
         "start_year": start_year,
         "end_year": end_year,
         "candidate_codes": len(candidate_codes),
@@ -2026,9 +2865,371 @@ def _write_report(
             "industry_map": str(raw_dir / INDUSTRY_MAP_FILE),
         },
     }
-    (raw_dir / REPORT_FILE).write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _dart_client(args: argparse.Namespace, max_requests: int) -> HttpClient:
+    return HttpClient(
+        timeout=args.timeout_seconds,
+        retries=args.request_retries,
+        sleep_seconds=args.request_sleep_seconds,
+        max_requests_per_minute=args.dart_max_requests_per_minute,
+        max_requests=max_requests,
+        service_name="OpenDART",
     )
+
+
+def _data_go_client(args: argparse.Namespace) -> HttpClient:
+    return HttpClient(
+        timeout=args.timeout_seconds,
+        retries=args.request_retries,
+        sleep_seconds=args.request_sleep_seconds,
+        max_requests_per_minute=args.data_go_max_requests_per_minute,
+        max_requests=args.data_go_max_requests_per_run,
+        service_name="data.go.kr",
+    )
+
+
+def _print_limits(service: str, per_minute: float, per_run: int) -> None:
+    print(f"{service} limits: {per_minute:g}/minute, {per_run}/run")
+
+
+def _update_quarterly(
+    args: argparse.Namespace, raw_dir: Path, dart_key: str, corp_map: pd.DataFrame, disclosures: pd.DataFrame
+) -> tuple[dict, int]:
+    """Quarterly values and their request count."""
+    clients = [
+        _dart_client(args, limit) for limit in (args.dart_max_requests_per_run, args.xbrl_max_requests_per_run)
+    ]
+    stats = _update_quarterly_values(
+        client=clients[0],
+        xbrl_client=clients[1],
+        dart_key=dart_key,
+        raw_dir=raw_dir,
+        corp_map=corp_map,
+        disclosures=disclosures,
+        start_year=int(args.quarterly_start_year),
+        end_year=_quarterly_end_year(args),
+        refresh_years=args.quarterly_refresh_years,
+        workers=args.max_workers,
+        checkpoint_every=args.checkpoint_every,
+        reparse=args.reparse_xbrl,
+    )
+    return stats, clients[0].request_count + clients[1].request_count
+
+
+def _update_annual_xbrl(
+    args: argparse.Namespace,
+    raw_dir: Path,
+    dart_key: str,
+    corp_map: pd.DataFrame,
+    disclosures: pd.DataFrame,
+    summary: pd.DataFrame,
+) -> tuple[dict[str, object], int]:
+    """Values of every annual filing version and their request count."""
+    client = _dart_client(args, args.xbrl_max_requests_per_run)
+    stats = _update_xbrl_versions(
+        client=client,
+        dart_key=dart_key,
+        raw_dir=raw_dir,
+        corp_map=corp_map,
+        disclosures=disclosures,
+        summary=summary,
+        workers=args.max_workers,
+        checkpoint_every=args.checkpoint_every,
+        reparse=args.reparse_xbrl,
+    )
+    return stats, client.request_count
+
+
+def _update_stock_issuance(
+    args: argparse.Namespace, raw_dir: Path, client: HttpClient, data_key: str
+) -> tuple[dict, int]:
+    """Download the issued-share disclosures. Returns the statistics and the request count."""
+    count_before = client.request_count
+    start_year, end_year = _stock_issuance_years(args)
+    stock_issuance, expected_counts = _fetch_stock_issuance_disclosures(
+        client=client, data_key=data_key, start_year=start_year, end_year=end_year
+    )
+    path = raw_dir / STOCK_ISSUANCE_FILE
+    _atomic_write_parquet(stock_issuance, path)
+    _record_source_time(raw_dir, "stock_issuance")
+    stats = _stock_issuance_stats(stock_issuance, expected_year_counts=expected_counts)
+    print(f"saved: {path} rows={len(stock_issuance)}")
+    return stats, client.request_count - count_before
+
+
+def _update_stock_dividends(
+    raw_dir: Path, client: HttpClient, data_key: str
+) -> tuple[dict[str, object], int, dict[str, int]]:
+    """Download the dividends and keep earlier rows the source no longer returns.
+
+    Returns the statistics, the request count and what was retained.
+    """
+    count_before = client.request_count
+    path = raw_dir / STOCK_DIVIDEND_FILE
+    stock_dividends, retention = _merge_stock_dividends(
+        _read_existing(path), _fetch_stock_dividends(client=client, data_key=data_key)
+    )
+    _atomic_write_parquet(stock_dividends, path)
+    _record_source_time(raw_dir, "stock_dividends")
+    print(f"saved: {path} rows={len(stock_dividends)}")
+    return _stock_dividend_stats(stock_dividends), client.request_count - count_before, retention
+
+
+def _refresh_corp_map(
+    args: argparse.Namespace, raw_dir: Path, client: HttpClient, dart_key: str, candidate_codes: set[str]
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """(all mapped companies, those among candidate_codes, excluded codes)."""
+    path = raw_dir / CORP_MAP_FILE
+    existing = _read_existing(path)
+    dart_map = _load_or_download_corp_code_map(
+        client=client,
+        dart_key=dart_key,
+        cache_path=raw_dir / DART_CORP_CODES_FILE,
+        max_age_days=args.corp_code_cache_max_age_days,
+        force_refresh=args.refresh_corp_codes,
+    )
+    full_corp_map, excluded_codes = _build_corp_map(
+        client=client,
+        dart_key=dart_key,
+        dart_map=dart_map,
+        candidate_codes=candidate_codes,
+        existing=existing,
+        workers=args.max_workers,
+        checkpoint_path=path,
+        checkpoint_every=args.checkpoint_every,
+    )
+    full_corp_map.to_parquet(path, index=False)
+    corp_map = full_corp_map[full_corp_map["stock_code"].map(_normalize_code).isin(candidate_codes)].copy()
+    print(f"saved: {path} rows={len(full_corp_map)} selected_rows={len(corp_map)}")
+    return full_corp_map, corp_map, excluded_codes
+
+
+def _refresh_disclosures(
+    args: argparse.Namespace,
+    raw_dir: Path,
+    client: HttpClient,
+    dart_key: str,
+    corp_map: pd.DataFrame,
+    end_date: pd.Timestamp,
+) -> pd.DataFrame:
+    """The filing list: full history for new companies, the recent overlap for the others."""
+    path = raw_dir / DISCLOSURE_FILE
+    existing = _read_existing(path, DISCLOSURE_COLUMNS)
+    if args.skip_disclosures:
+        return existing
+    corp_codes = set(corp_map["corp_code"].astype(str)) - {""}
+    known = set(existing["corp_code"].astype(str)) - {""} if not existing.empty else set()
+    fetched: list[pd.DataFrame] = []
+    if missing := sorted(corp_codes - known):
+        fetched.append(
+            _fetch_initial_disclosures(
+                client=client,
+                dart_key=dart_key,
+                corp_codes=missing,
+                start_date=f"{args.start_year}0101",
+                end_date=end_date.strftime("%Y%m%d"),
+                workers=args.max_workers,
+            )
+        )
+    if not existing.empty:
+        fetch_start = _disclosure_fetch_start(
+            existing, corp_codes, start_year=args.start_year, overlap_days=args.disclosure_overlap_days
+        )
+        print(f"OpenDART disclosure refresh from {fetch_start.date()}")
+        if fetch_start <= end_date:
+            fetched.append(
+                _fetch_recent_disclosures(
+                    client=client,
+                    dart_key=dart_key,
+                    corp_codes=corp_codes,
+                    start=fetch_start,
+                    end=end_date,
+                    workers=args.max_workers,
+                )
+            )
+    normalized = _normalize_disclosures(pd.concat(fetched, ignore_index=True) if fetched else pd.DataFrame())
+    disclosures = _merge_by_key(existing, normalized, ["rcept_no"]).sort_values(["rcept_dt", "rcept_no"])
+    disclosures.to_parquet(path, index=False)
+    _record_source_time(raw_dir, "disclosures")
+    print(f"saved: {path} rows={len(disclosures)}")
+    return disclosures
+
+
+def _refresh_summary(
+    args: argparse.Namespace, raw_dir: Path, client: HttpClient, data_key: str, corp_map: pd.DataFrame, end_year: int
+) -> pd.DataFrame:
+    """Annual summary statements of data.go.kr."""
+    path = raw_dir / SUMMARY_FILE
+    existing = _read_existing(path, SUMMARY_COLUMNS)
+    if args.skip_financials:
+        return existing
+    fetched = _fetch_summaries(
+        client=client,
+        data_key=data_key,
+        corp_map=corp_map,
+        start_year=args.start_year,
+        end_year=end_year,
+        small_universe_threshold=args.small_universe_threshold,
+    )
+    summary = _merge_by_key(existing, fetched, ["crno", "bizYear", "basDt", "fnclDcd"]).sort_values(
+        ["bizYear", "crno", "fnclDcd"]
+    )
+    summary.to_parquet(path, index=False)
+    _record_source_time(raw_dir, "summary")
+    print(f"saved: {path} rows={len(summary)}")
+    return summary
+
+
+def _refresh_industry_map(
+    args: argparse.Namespace,
+    raw_dir: Path,
+    client: HttpClient,
+    data_key: str,
+    corp_map: pd.DataFrame,
+    end_date: pd.Timestamp,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(company profiles, industry map)."""
+    path = raw_dir / COMPANY_PROFILE_FILE
+    profiles = _read_existing(path, COMPANY_PROFILE_COLUMNS)
+    if args.include_company_profiles:
+        profiles = _fetch_company_profiles(
+            client=client,
+            data_key=data_key,
+            corp_map=corp_map,
+            existing=profiles,
+            query_bas_dt=end_date.strftime("%Y%m%d"),
+            refresh=args.refresh_company_profiles,
+            checkpoint_path=path,
+            checkpoint_every=args.checkpoint_every,
+        )
+        profiles.to_parquet(path, index=False)
+        print(f"saved: {path} rows={len(profiles)}")
+    industry_map = _build_industry_map(profiles, corp_map)
+    if not industry_map.empty:
+        industry_map.to_parquet(raw_dir / INDUSTRY_MAP_FILE, index=False)
+        print(
+            f"saved: {raw_dir / INDUSTRY_MAP_FILE} rows={len(industry_map)} "
+            f"with_industry={industry_map['industry_name'].astype(bool).sum()}"
+        )
+    return profiles, industry_map
+
+
+def _run_xbrl_linkbases_only(args: argparse.Namespace, raw_dir: Path) -> int:
+    client = _dart_client(args, args.xbrl_max_requests_per_run)
+    stats = _update_xbrl_linkbases(
+        client=client, dart_key=_required_env("OPENDART_API_KEY"), raw_dir=raw_dir, workers=args.max_workers
+    )
+    print(f"xbrl_linkbases: api_requests={client.request_count}")
+    return 0 if not stats["fetched_failed"] else 1
+
+
+def _run_quarterly_only(args: argparse.Namespace, raw_dir: Path) -> int:
+    stats, requests = _update_quarterly(
+        args,
+        raw_dir,
+        _required_env("OPENDART_API_KEY"),
+        _read_existing(_required_raw(raw_dir / CORP_MAP_FILE)),
+        _read_existing(_required_raw(raw_dir / DISCLOSURE_FILE), DISCLOSURE_COLUMNS),
+    )
+    _update_quarterly_report(raw_dir=raw_dir, stats=stats, request_count=requests)
+    print(f"saved: {raw_dir / REPORT_FILE}")
+    return 0
+
+
+def _run_company_industry_only(args: argparse.Namespace, raw_dir: Path) -> int:
+    client = _dart_client(args, args.dart_max_requests_per_run)
+    stats = _update_company_industry(
+        client=client,
+        dart_key=_required_env("OPENDART_API_KEY"),
+        raw_dir=raw_dir,
+        workers=args.max_workers,
+        checkpoint_every=args.checkpoint_every,
+    )
+    print(f"company_industry: {stats} api_requests={client.request_count}")
+    return 0
+
+
+def _run_xbrl_versions_only(args: argparse.Namespace, raw_dir: Path) -> int:
+    dart_key = _required_env("OPENDART_API_KEY")
+    _print_limits("OpenDART XBRL", args.dart_max_requests_per_minute, args.xbrl_max_requests_per_run)
+    stats, requests = _update_annual_xbrl(
+        args,
+        raw_dir,
+        dart_key,
+        _read_existing(_required_raw(raw_dir / CORP_MAP_FILE)),
+        _read_existing(_required_raw(raw_dir / DISCLOSURE_FILE), DISCLOSURE_COLUMNS),
+        _read_existing(_required_raw(raw_dir / SUMMARY_FILE), SUMMARY_COLUMNS),
+    )
+    _update_xbrl_report(raw_dir=raw_dir, stats=stats, request_count=requests)
+    print(f"saved: {raw_dir / REPORT_FILE}")
+    return 0
+
+
+def _run_stock_issuance_only(args: argparse.Namespace, raw_dir: Path) -> int:
+    data_key = _required_env("DATA_GO_KR_SERVICE_KEY")
+    client = _data_go_client(args)
+    _print_limits("data.go.kr API", args.data_go_max_requests_per_minute, args.data_go_max_requests_per_run)
+    stats, requests = _update_stock_issuance(args, raw_dir, client, data_key)
+    _update_stock_issuance_report(raw_dir=raw_dir, stats=stats, request_count=requests)
+    print(f"saved: {raw_dir / REPORT_FILE}")
+    print("stock_issuance:", stats)
+    return 0
+
+
+def _run_dividends_only(args: argparse.Namespace, raw_dir: Path) -> int:
+    data_key = _required_env("DATA_GO_KR_SERVICE_KEY")
+    client = _data_go_client(args)
+    _print_limits("data.go.kr API", args.data_go_max_requests_per_minute, args.data_go_max_requests_per_run)
+    stats, requests, retention = _update_stock_dividends(raw_dir, client, data_key)
+    _update_stock_dividend_report(raw_dir=raw_dir, stats=stats, request_count=requests, retention=retention)
+    print("stock_dividends retained from earlier:", retention)
+    print(f"saved: {raw_dir / REPORT_FILE}")
+    print("stock_dividends:", stats)
+    return 0
+
+
+# Option that refreshes one source and nothing else -> what it runs.
+ONLY_MODES = {
+    "stock_issuance_only": _run_stock_issuance_only,
+    "dividends_only": _run_dividends_only,
+    "xbrl_versions_only": _run_xbrl_versions_only,
+    "company_industry_only": _run_company_industry_only,
+    "quarterly_only": _run_quarterly_only,
+    "xbrl_linkbases_only": _run_xbrl_linkbases_only,
+}
+
+
+def _quarterly_end_year(args: argparse.Namespace) -> int:
+    return int(args.quarterly_end_year or pd.Timestamp.today().year)
+
+
+def _stock_issuance_years(args: argparse.Namespace) -> tuple[int, int]:
+    return int(args.stock_issuance_start_year), int(args.stock_issuance_end_year or pd.Timestamp.today().year)
+
+
+def _selected_mode(args: argparse.Namespace) -> str | None:
+    """Check the options that depend on each other; return the chosen --...-only option."""
+    chosen = [name for name in ONLY_MODES if getattr(args, name)]
+    if len(chosen) > 1:
+        options = [f"--{name.replace('_', '-')}" for name in ONLY_MODES]
+        raise ValueError(f"{', '.join(options[:-1])} and {options[-1]} cannot be used together")
+    if (args.include_quarterly or args.quarterly_only) and not (
+        QUARTERLY_START_YEAR <= int(args.quarterly_start_year) <= _quarterly_end_year(args)
+    ):
+        raise ValueError(
+            f"Quarterly years must satisfy {QUARTERLY_START_YEAR} <= "
+            "quarterly-start-year <= quarterly-end-year"
+        )
+    if args.include_stock_issuance or args.stock_issuance_only:
+        start_year, end_year = _stock_issuance_years(args)
+        if start_year < 2015 or end_year < start_year:
+            raise ValueError(
+                "Stock-issuance years must satisfy "
+                "2015 <= stock-issuance-start-year <= stock-issuance-end-year"
+            )
+    return chosen[0] if chosen else None
 
 
 def main() -> int:
@@ -2036,150 +3237,12 @@ def main() -> int:
     _load_env()
     raw_dir = _resolve(args.raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
-    if (
-        int(bool(args.stock_issuance_only))
-        + int(bool(args.dividends_only))
-        + int(bool(args.xbrl_versions_only))
-        + int(bool(args.company_industry_only))
-    ) > 1:
-        raise ValueError(
-            "--stock-issuance-only, --dividends-only, --xbrl-versions-only and "
-            "--company-industry-only cannot be used together"
-        )
-    if args.company_industry_only:
-        client = HttpClient(
-            timeout=args.timeout_seconds,
-            retries=args.request_retries,
-            sleep_seconds=args.request_sleep_seconds,
-            max_requests_per_minute=args.dart_max_requests_per_minute,
-            max_requests=args.dart_max_requests_per_run,
-            service_name="OpenDART",
-        )
-        stats = _update_company_industry(
-            client=client,
-            dart_key=_required_env("OPENDART_API_KEY"),
-            raw_dir=raw_dir,
-            workers=args.max_workers,
-            checkpoint_every=args.checkpoint_every,
-        )
-        print(f"company_industry: {stats} api_requests={client.request_count}")
-        return 0
-    if args.xbrl_versions_only:
-        dart_key = _required_env("OPENDART_API_KEY")
-        xbrl_client = HttpClient(
-            timeout=args.timeout_seconds,
-            retries=args.request_retries,
-            sleep_seconds=args.request_sleep_seconds,
-            max_requests_per_minute=args.dart_max_requests_per_minute,
-            max_requests=args.xbrl_max_requests_per_run,
-            service_name="OpenDART",
-        )
-        print(
-            "OpenDART XBRL limits: "
-            f"{args.dart_max_requests_per_minute:g}/minute, "
-            f"{args.xbrl_max_requests_per_run}/run"
-        )
-        xbrl_stats = _update_xbrl_versions(
-            client=xbrl_client,
-            dart_key=dart_key,
-            raw_dir=raw_dir,
-            corp_map=_read_existing(_required_raw(raw_dir / CORP_MAP_FILE)),
-            disclosures=_read_existing(
-                _required_raw(raw_dir / DISCLOSURE_FILE), DISCLOSURE_COLUMNS
-            ),
-            summary=_read_existing(_required_raw(raw_dir / SUMMARY_FILE), SUMMARY_COLUMNS),
-            workers=args.max_workers,
-            checkpoint_every=args.checkpoint_every,
-            reparse=args.reparse_xbrl,
-        )
-        _update_xbrl_report(
-            raw_dir=raw_dir, stats=xbrl_stats, request_count=xbrl_client.request_count
-        )
-        print(f"saved: {raw_dir / REPORT_FILE}")
-        return 0
-    stock_issuance_start_year = int(args.stock_issuance_start_year)
-    stock_issuance_end_year = int(
-        args.stock_issuance_end_year or pd.Timestamp.today().year
-    )
-    if (args.include_stock_issuance or args.stock_issuance_only) and (
-        stock_issuance_start_year < 2015
-        or stock_issuance_end_year < stock_issuance_start_year
-    ):
-        raise ValueError(
-            "Stock-issuance years must satisfy "
-            "2015 <= stock-issuance-start-year <= stock-issuance-end-year"
-        )
+    if mode := _selected_mode(args):
+        return ONLY_MODES[mode](args, raw_dir)
+    return _run_all_sources(args, raw_dir)
 
-    if args.stock_issuance_only:
-        data_key = _required_env("DATA_GO_KR_SERVICE_KEY")
-        data_go_client = HttpClient(
-            timeout=args.timeout_seconds,
-            retries=args.request_retries,
-            sleep_seconds=args.request_sleep_seconds,
-            max_requests_per_minute=args.data_go_max_requests_per_minute,
-            max_requests=args.data_go_max_requests_per_run,
-            service_name="data.go.kr",
-        )
-        print(
-            "data.go.kr API limits: "
-            f"{args.data_go_max_requests_per_minute:g}/minute, "
-            f"{args.data_go_max_requests_per_run}/run"
-        )
-        stock_issuance, expected_counts = _fetch_stock_issuance_disclosures(
-            client=data_go_client,
-            data_key=data_key,
-            start_year=stock_issuance_start_year,
-            end_year=stock_issuance_end_year,
-        )
-        stock_issuance_path = raw_dir / STOCK_ISSUANCE_FILE
-        _atomic_write_parquet(stock_issuance, stock_issuance_path)
-        stock_issuance_stats = _stock_issuance_stats(
-            stock_issuance, expected_year_counts=expected_counts
-        )
-        _update_stock_issuance_report(
-            raw_dir=raw_dir,
-            stats=stock_issuance_stats,
-            request_count=data_go_client.request_count,
-        )
-        print(f"saved: {stock_issuance_path} rows={len(stock_issuance)}")
-        print(f"saved: {raw_dir / REPORT_FILE}")
-        print("stock_issuance:", stock_issuance_stats)
-        return 0
 
-    if args.dividends_only:
-        data_key = _required_env("DATA_GO_KR_SERVICE_KEY")
-        data_go_client = HttpClient(
-            timeout=args.timeout_seconds,
-            retries=args.request_retries,
-            sleep_seconds=args.request_sleep_seconds,
-            max_requests_per_minute=args.data_go_max_requests_per_minute,
-            max_requests=args.data_go_max_requests_per_run,
-            service_name="data.go.kr",
-        )
-        print(
-            "data.go.kr API limits: "
-            f"{args.data_go_max_requests_per_minute:g}/minute, "
-            f"{args.data_go_max_requests_per_run}/run"
-        )
-        stock_dividend_path = raw_dir / STOCK_DIVIDEND_FILE
-        stock_dividends, dividend_retention = _merge_stock_dividends(
-            _read_existing(stock_dividend_path),
-            _fetch_stock_dividends(client=data_go_client, data_key=data_key),
-        )
-        _atomic_write_parquet(stock_dividends, stock_dividend_path)
-        stock_dividend_stats = _stock_dividend_stats(stock_dividends)
-        _update_stock_dividend_report(
-            raw_dir=raw_dir,
-            stats=stock_dividend_stats,
-            request_count=data_go_client.request_count,
-            retention=dividend_retention,
-        )
-        print("stock_dividends retained from earlier:", dividend_retention)
-        print(f"saved: {stock_dividend_path} rows={len(stock_dividends)}")
-        print(f"saved: {raw_dir / REPORT_FILE}")
-        print("stock_dividends:", stock_dividend_stats)
-        return 0
-
+def _run_all_sources(args: argparse.Namespace, raw_dir: Path) -> int:
     dart_key = _required_env("OPENDART_API_KEY")
     data_key = _required_env("DATA_GO_KR_SERVICE_KEY")
     close_file = _resolve(args.close_file)
@@ -2188,229 +3251,37 @@ def main() -> int:
         raise ValueError("Financial years must satisfy 2015 <= start-year <= end-year")
     end_date = pd.Timestamp(args.end_date or pd.Timestamp.today()).normalize()
     candidate_codes = _load_candidate_codes(close_file, _parse_codes(args.codes))
+    dart_client = _dart_client(args, args.dart_max_requests_per_run)
+    data_go_client = _data_go_client(args)
+    _print_limits("OpenDART API", args.dart_max_requests_per_minute, args.dart_max_requests_per_run)
+    _print_limits("data.go.kr API", args.data_go_max_requests_per_minute, args.data_go_max_requests_per_run)
 
-    dart_client = HttpClient(
-        timeout=args.timeout_seconds,
-        retries=args.request_retries,
-        sleep_seconds=args.request_sleep_seconds,
-        max_requests_per_minute=args.dart_max_requests_per_minute,
-        max_requests=args.dart_max_requests_per_run,
-        service_name="OpenDART",
-    )
-    data_go_client = HttpClient(
-        timeout=args.timeout_seconds,
-        retries=args.request_retries,
-        sleep_seconds=args.request_sleep_seconds,
-        max_requests_per_minute=args.data_go_max_requests_per_minute,
-        max_requests=args.data_go_max_requests_per_run,
-        service_name="data.go.kr",
-    )
-    print(
-        "OpenDART API limits: "
-        f"{args.dart_max_requests_per_minute:g}/minute, "
-        f"{args.dart_max_requests_per_run}/run"
-    )
-    print(
-        "data.go.kr API limits: "
-        f"{args.data_go_max_requests_per_minute:g}/minute, "
-        f"{args.data_go_max_requests_per_run}/run"
-    )
-    stock_issuance = _read_existing(raw_dir / STOCK_ISSUANCE_FILE)
-    stock_issuance_stats: dict | None = None
-    stock_issuance_request_count = 0
+    # Sources that are not refreshed keep their earlier file and are still reported.
+    issuance_stats: dict | None = None
+    issuance_requests = 0
     if args.include_stock_issuance:
-        request_count_before = data_go_client.request_count
-        stock_issuance, expected_counts = _fetch_stock_issuance_disclosures(
-            client=data_go_client,
-            data_key=data_key,
-            start_year=stock_issuance_start_year,
-            end_year=stock_issuance_end_year,
-        )
-        stock_issuance_request_count = (
-            data_go_client.request_count - request_count_before
-        )
-        _atomic_write_parquet(stock_issuance, raw_dir / STOCK_ISSUANCE_FILE)
-        stock_issuance_stats = _stock_issuance_stats(
-            stock_issuance, expected_year_counts=expected_counts
-        )
-        print(
-            f"saved: {raw_dir / STOCK_ISSUANCE_FILE} "
-            f"rows={len(stock_issuance)}"
-        )
-    elif not stock_issuance.empty:
-        stock_issuance_stats = _stock_issuance_stats(stock_issuance)
-
-    stock_dividends = _read_existing(raw_dir / STOCK_DIVIDEND_FILE)
-    stock_dividend_stats: dict[str, object] | None = None
-    stock_dividend_request_count = 0
+        issuance_stats, issuance_requests = _update_stock_issuance(args, raw_dir, data_go_client, data_key)
+    elif not (stock_issuance := _read_existing(raw_dir / STOCK_ISSUANCE_FILE)).empty:
+        issuance_stats = _stock_issuance_stats(stock_issuance)
+    dividend_stats: dict[str, object] | None = None
+    dividend_requests = 0
     dividend_retention: dict[str, int] | None = None
     if args.include_dividends:
-        request_count_before = data_go_client.request_count
-        stock_dividends, dividend_retention = _merge_stock_dividends(
-            stock_dividends,
-            _fetch_stock_dividends(client=data_go_client, data_key=data_key),
-        )
-        stock_dividend_request_count = (
-            data_go_client.request_count - request_count_before
-        )
-        _atomic_write_parquet(stock_dividends, raw_dir / STOCK_DIVIDEND_FILE)
-        stock_dividend_stats = _stock_dividend_stats(stock_dividends)
-        print(
-            f"saved: {raw_dir / STOCK_DIVIDEND_FILE} "
-            f"rows={len(stock_dividends)}"
-        )
-    elif not stock_dividends.empty:
-        stock_dividend_stats = _stock_dividend_stats(stock_dividends)
+        dividend_stats, dividend_requests, dividend_retention = _update_stock_dividends(
+            raw_dir, data_go_client, data_key)
+    elif not (stock_dividends := _read_existing(raw_dir / STOCK_DIVIDEND_FILE)).empty:
+        dividend_stats = _stock_dividend_stats(stock_dividends)
 
-    existing_map = _read_existing(raw_dir / CORP_MAP_FILE)
-    dart_map = _load_or_download_corp_code_map(
-        client=dart_client,
-        dart_key=dart_key,
-        cache_path=raw_dir / DART_CORP_CODES_FILE,
-        max_age_days=args.corp_code_cache_max_age_days,
-        force_refresh=args.refresh_corp_codes,
-    )
-    full_corp_map, excluded_codes = _build_corp_map(
-        client=dart_client,
-        dart_key=dart_key,
-        dart_map=dart_map,
-        candidate_codes=candidate_codes,
-        existing=existing_map,
-        workers=args.max_workers,
-        checkpoint_path=raw_dir / CORP_MAP_FILE,
-        checkpoint_every=args.checkpoint_every,
-    )
-    full_corp_map.to_parquet(raw_dir / CORP_MAP_FILE, index=False)
-    corp_map = full_corp_map[
-        full_corp_map["stock_code"].map(_normalize_code).isin(candidate_codes)
-    ].copy()
-    print(
-        f"saved: {raw_dir / CORP_MAP_FILE} rows={len(full_corp_map)} "
-        f"selected_rows={len(corp_map)}"
-    )
-
-    existing_disclosures = _read_existing(raw_dir / DISCLOSURE_FILE, DISCLOSURE_COLUMNS)
-    disclosures = existing_disclosures
-    if not args.skip_disclosures:
-        corp_codes = set(corp_map["corp_code"].astype(str)) - {""}
-        existing_corp_codes = (
-            set(existing_disclosures["corp_code"].astype(str)) - {""}
-            if not existing_disclosures.empty
-            else set()
-        )
-        missing_corp_codes = sorted(corp_codes - existing_corp_codes)
-        fetched_parts: list[pd.DataFrame] = []
-        if missing_corp_codes:
-            fetched_parts.append(
-                _fetch_initial_disclosures(
-                    client=dart_client,
-                    dart_key=dart_key,
-                    corp_codes=missing_corp_codes,
-                    start_date=f"{args.start_year}0101",
-                    end_date=end_date.strftime("%Y%m%d"),
-                    workers=args.max_workers,
-                )
-            )
-        if not existing_disclosures.empty:
-            latest = pd.to_datetime(
-                existing_disclosures["rcept_dt"], format="%Y%m%d", errors="coerce"
-            ).max()
-            if pd.isna(latest):
-                latest = pd.Timestamp(f"{args.start_year}-01-01")
-            fetch_start = max(
-                pd.Timestamp(f"{args.start_year}-01-01"),
-                latest - pd.Timedelta(days=max(args.disclosure_overlap_days, 0)),
-            )
-            if fetch_start <= end_date:
-                fetched_parts.append(
-                    _fetch_recent_disclosures(
-                        client=dart_client,
-                        dart_key=dart_key,
-                        corp_codes=corp_codes,
-                        start=fetch_start,
-                        end=end_date,
-                        workers=args.max_workers,
-                    )
-                )
-        fetched_disclosures = _normalize_disclosures(
-            pd.concat(fetched_parts, ignore_index=True)
-            if fetched_parts
-            else pd.DataFrame()
-        )
-        disclosures = _merge_by_key(
-            existing_disclosures, fetched_disclosures, ["rcept_no"]
-        ).sort_values(["rcept_dt", "rcept_no"])
-        disclosures.to_parquet(raw_dir / DISCLOSURE_FILE, index=False)
-        print(f"saved: {raw_dir / DISCLOSURE_FILE} rows={len(disclosures)}")
-
-    existing_summary = _read_existing(raw_dir / SUMMARY_FILE, SUMMARY_COLUMNS)
-    summary = existing_summary
-    if not args.skip_financials:
-        fetched_summary = _fetch_summaries(
-            client=data_go_client,
-            data_key=data_key,
-            corp_map=corp_map,
-            start_year=args.start_year,
-            end_year=end_year,
-            small_universe_threshold=args.small_universe_threshold,
-        )
-        summary = _merge_by_key(
-            existing_summary,
-            fetched_summary,
-            ["crno", "bizYear", "basDt", "fnclDcd"],
-        ).sort_values(["bizYear", "crno", "fnclDcd"])
-        summary.to_parquet(raw_dir / SUMMARY_FILE, index=False)
-        print(f"saved: {raw_dir / SUMMARY_FILE} rows={len(summary)}")
-
+    full_corp_map, corp_map, excluded_codes = _refresh_corp_map(args, raw_dir, dart_client, dart_key, candidate_codes)
+    disclosures = _refresh_disclosures(args, raw_dir, dart_client, dart_key, corp_map, end_date)
+    summary = _refresh_summary(args, raw_dir, data_go_client, data_key, corp_map, end_year)
     xbrl_stats: dict[str, object] | None = None
-    xbrl_request_count = 0
     if args.include_xbrl_versions:
-        xbrl_client = HttpClient(
-            timeout=args.timeout_seconds,
-            retries=args.request_retries,
-            sleep_seconds=args.request_sleep_seconds,
-            max_requests_per_minute=args.dart_max_requests_per_minute,
-            max_requests=args.xbrl_max_requests_per_run,
-            service_name="OpenDART",
-        )
-        xbrl_stats = _update_xbrl_versions(
-            client=xbrl_client,
-            dart_key=dart_key,
-            raw_dir=raw_dir,
-            corp_map=full_corp_map,
-            disclosures=disclosures,
-            summary=summary,
-            workers=args.max_workers,
-            checkpoint_every=args.checkpoint_every,
-            reparse=args.reparse_xbrl,
-        )
-        xbrl_request_count = xbrl_client.request_count
-
-    existing_profiles = _read_existing(
-        raw_dir / COMPANY_PROFILE_FILE, COMPANY_PROFILE_COLUMNS
-    )
-    company_profiles = existing_profiles
-    if args.include_company_profiles:
-        company_profiles = _fetch_company_profiles(
-            client=data_go_client,
-            data_key=data_key,
-            corp_map=corp_map,
-            existing=existing_profiles,
-            query_bas_dt=end_date.strftime("%Y%m%d"),
-            refresh=args.refresh_company_profiles,
-            checkpoint_path=raw_dir / COMPANY_PROFILE_FILE,
-            checkpoint_every=args.checkpoint_every,
-        )
-        company_profiles.to_parquet(raw_dir / COMPANY_PROFILE_FILE, index=False)
-        print(f"saved: {raw_dir / COMPANY_PROFILE_FILE} rows={len(company_profiles)}")
-
-    industry_map = _build_industry_map(company_profiles, corp_map)
-    if not industry_map.empty:
-        industry_map.to_parquet(raw_dir / INDUSTRY_MAP_FILE, index=False)
-        print(
-            f"saved: {raw_dir / INDUSTRY_MAP_FILE} rows={len(industry_map)} "
-            f"with_industry={industry_map['industry_name'].astype(bool).sum()}"
-        )
+        xbrl_stats, xbrl_requests = _update_annual_xbrl(args, raw_dir, dart_key, full_corp_map, disclosures, summary)
+    quarterly_stats: dict[str, object] | None = None
+    if args.include_quarterly:
+        quarterly_stats, quarterly_requests = _update_quarterly(args, raw_dir, dart_key, full_corp_map, disclosures)
+    company_profiles, industry_map = _refresh_industry_map(args, raw_dir, data_go_client, data_key, corp_map, end_date)
 
     _write_report(
         raw_dir=raw_dir,
@@ -2426,23 +3297,15 @@ def main() -> int:
         dart_request_count=dart_client.request_count,
         data_go_request_count=data_go_client.request_count,
     )
-    if stock_issuance_stats is not None:
-        _update_stock_issuance_report(
-            raw_dir=raw_dir,
-            stats=stock_issuance_stats,
-            request_count=stock_issuance_request_count,
-        )
-    if stock_dividend_stats is not None:
+    if issuance_stats is not None:
+        _update_stock_issuance_report(raw_dir=raw_dir, stats=issuance_stats, request_count=issuance_requests)
+    if dividend_stats is not None:
         _update_stock_dividend_report(
-            raw_dir=raw_dir,
-            stats=stock_dividend_stats,
-            request_count=stock_dividend_request_count,
-            retention=dividend_retention,
-        )
+            raw_dir=raw_dir, stats=dividend_stats, request_count=dividend_requests, retention=dividend_retention)
     if xbrl_stats is not None:
-        _update_xbrl_report(
-            raw_dir=raw_dir, stats=xbrl_stats, request_count=xbrl_request_count
-        )
+        _update_xbrl_report(raw_dir=raw_dir, stats=xbrl_stats, request_count=xbrl_requests)
+    if quarterly_stats is not None:
+        _update_quarterly_report(raw_dir=raw_dir, stats=quarterly_stats, request_count=quarterly_requests)
     print(f"saved: {raw_dir / REPORT_FILE}")
     print(
         "coverage:",

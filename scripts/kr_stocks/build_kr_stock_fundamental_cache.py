@@ -15,11 +15,33 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.kr_stocks.dart_xbrl import (  # noqa: E402
+from scripts.kr_stocks.dart_bulk_financials import (  # noqa: E402
+    EQUITY_SPLIT_SHEETS,
+    FACT_COLUMN_PREFIX,
+    OWNERS_EQUITY_TAG,
+    OWNERS_NET_INCOME_TAG,
+    attach_annual_facts,
+    fact_tags_needed,
+    load_annual_calc_pairs,
+    load_annual_facts,
+    load_annual_split_rows,
+    load_annual_xbrl_rows,
+    parse_fact_items,
+)
+from scripts.kr_stocks.dart_xbrl import (
     XBRL_ITEM_COLUMNS,
     annual_filing_versions,
     extract_period_ym,
+    filing_unit_factor,
     multi_period_year_periods,
+    unit_scale_comparable,
+    unit_scale_factors,
+)
+from scripts.kr_stocks.quarterly_fundamentals import (
+    FLOAT64_FRAMES,
+    QUARTERLY_FRAMES,
+    annual_report_rows,
+    build_quarterly_events,
 )
 
 DEFAULT_RAW_DIR = ROOT / "data" / "kr_stocks" / "raw"
@@ -31,8 +53,19 @@ SUMMARY_FILE = "fundamental_summary.parquet"
 STOCK_ISSUANCE_FILE = "fundamental_stock_issuance_disclosures.parquet"
 STOCK_DIVIDEND_FILE = "fundamental_stock_dividends.parquet"
 XBRL_VALUES_FILE = "fundamental_xbrl_values.parquet"
+QUARTERLY_VALUES_FILE = "fundamental_quarterly_values.parquet"
+FACTS_DIR = "fundamental_facts"
 MARCAP_FILE = "marcap_daily.parquet"
 REPORT_FILE = "fundamental_cache_report.json"
+DOWNLOAD_REPORT_FILE = "fundamental_download_report.json"
+# Download times of each raw source (update_kr_stock_fundamentals.py). The summary,
+# stock-issuance and dividend sources only give the latest filing's values, and the
+# disclosure list decides which filing is the latest at each date (DATA-028). A summary
+# newer than the list dates a later correction back to the original's date; a source older
+# than the list has no values for corrections the list knows. Stock-issuance, dividend and
+# XBRL sources newer than the list only leave values missing, so they may be downloaded later.
+SOURCE_REFRESH_KEY = "source_refreshed_at"
+SOURCE_TIME_TOLERANCE = pd.Timedelta(days=1)
 
 RAW_VALUE_COLUMNS = {
     "fundamental_revenue": "enpSaleAmt",
@@ -82,6 +115,10 @@ FINANCIAL_HOLDING_NAME = "금융지주"
 # A REIT must carry "부동산투자회사" in its name (부동산투자회사법).
 REIT_NAME = "부동산투자회사"
 
+# Amounts of statements not reported in KRW (summary curCd) are left missing (DATA-029);
+# ratios of two amounts in the same currency are kept. A missing curCd counts as KRW.
+REPORTING_CURRENCY = "KRW"
+
 DERIVED_ABSOLUTE_EVENT_COLUMNS = [
     "fundamental_beginning_total_equity",
 ]
@@ -108,6 +145,30 @@ STOCK_ISSUANCE_EVENT_COLUMNS = {
 }
 
 DIVIDEND_TTM_MONTHS = 12
+
+# Filing-level event tables (one row per filing / payment, exact float64 values) written next to
+# the frames, for lookups and query pages. The frames are built from the same events.
+EVENT_TABLE_DIR = "events"
+EVENT_TABLE_COLUMNS = {
+    "annual": [
+        "stock_code", "corp_code", "rcept_no", "report_nm", "version", "is_final", "report_date",
+        "activation_date", "fundamental_financial_year", "basDt", "fnclDcd", "curCd",
+        *RAW_VALUE_COLUMNS, "fundamental_beginning_total_equity", *DEFAULT_EVENT_COLUMNS[:5],
+    ],
+    "quarterly": ["stock_code", "rcept_no", "reprt_code", "statement", "activation_date", "period_end"],
+    "shares": [
+        "stock_code", "rcptNo", "bizYear", "statement_date", "report_date", "activation_date",
+        *(column for column in STOCK_ISSUANCE_EVENT_COLUMNS if column != "fundamental_stock_issuance_available"),
+    ],
+    "dividends": [
+        "stock_code", "record_date", "payment_date", "activation_date", "fundamental_cash_dividend_per_share",
+        "record_share_count", "fundamental_cash_dividend_amount_proxy",
+    ],
+}
+
+
+# Facts of every report for the quarterly fact frames (the annual report is the fourth quarter).
+QUARTERLY_FACT_REPORTS = ("Q1", "H1", "Q3", "FY")
 
 
 def parse_args() -> argparse.Namespace:
@@ -165,6 +226,52 @@ def parse_args() -> argparse.Namespace:
             f"{XBRL_VALUES_FILE} (update_kr_stock_fundamentals.py "
             "--include-xbrl-versions). Without it only the final filing is used."
         ),
+    )
+    parser.add_argument(
+        "--include-quarterly",
+        action="store_true",
+        help=(
+            "Also write quarterly frames (fundamental_q_*, fundamental_ttm_*) from "
+            f"{QUARTERLY_VALUES_FILE} (update_kr_stock_fundamentals.py --include-quarterly). "
+            "With --use-xbrl-versions, earlier annual-report versions are annual events too."
+        ),
+    )
+    parser.add_argument(
+        "--allow-source-time-mismatch",
+        action="store_true",
+        help=(
+            "Build even when the raw sources were not downloaded together with the disclosure "
+            f"list (times in {DOWNLOAD_REPORT_FILE}); the problems are only printed (DATA-028)."
+        ),
+    )
+    parser.add_argument(
+        "--fix-unit-scale",
+        action="store_true",
+        help=(
+            "Divide annual filings whose values are 1,000x or 1,000,000x too large (unit "
+            "label errors, DATA-027), judged from each filing's comparative column against "
+            "the previous fiscal year known at activation. Needs --use-xbrl-versions, the "
+            f"prior columns in {XBRL_VALUES_FILE} and {QUARTERLY_VALUES_FILE}."
+        ),
+    )
+    parser.add_argument(
+        "--fact-items",
+        default="",
+        help=(
+            "Comma list of name=tag (e.g. owners_net_income=ifrs-full_"
+            "ProfitLossAttributableToOwnersOfParent). Each writes "
+            f"{FACT_COLUMN_PREFIX}<name>.parquet: the annual-report value of that item code "
+            f"from the facts table (dart_bulk_financials.py), per filing version like the other "
+            "annual frames. Earlier versions need --use-xbrl-versions. With --include-quarterly also "
+            f"{FACT_COLUMN_PREFIX}q_<name> (latest quarter's three months, or the quarter-end value of "
+            f"a balance item) and {FACT_COLUMN_PREFIX}ttm_<name> (flow items). Names must not start "
+            "with q_ or ttm_."
+        ),
+    )
+    parser.add_argument(
+        "--facts-dir",
+        default="",
+        help=f"Facts table folder. Defaults to <raw-dir>/{FACTS_DIR}.",
     )
     return parser.parse_args()
 
@@ -1122,6 +1229,37 @@ def _select_financial_statements(summary: pd.DataFrame) -> pd.DataFrame:
     return selected
 
 
+def _sub_annual_flags(
+    corp_code: pd.Series, bas_dt: pd.Series, disclosures: pd.DataFrame
+) -> tuple[np.ndarray, np.ndarray]:
+    """(aggregated, short) per row for _mask_sub_annual_statements: aggregated = another
+    annual-report period of the company ends earlier in the same calendar year; short = the
+    previous period ends fewer than SUB_ANNUAL_PERIOD_DAYS days earlier (and not aggregated)."""
+    versions = annual_filing_versions(disclosures)
+    month_end = pd.offsets.MonthEnd(0)
+    periods = versions[["corp_code", "period_ym"]].drop_duplicates()
+    periods = pd.DataFrame(
+        {
+            "corp_code": periods["corp_code"].to_numpy(),
+            "_period_end": pd.to_datetime(periods["period_ym"], format="%Y%m") + month_end,
+        }
+    )
+    period_ym = bas_dt.astype(str).str.slice(0, 6)
+    fiscal_end = pd.to_datetime(period_ym, format="%Y%m", errors="coerce") + month_end
+    rows = pd.DataFrame(
+        {"_row": np.arange(len(bas_dt)), "corp_code": corp_code.to_numpy(), "_fiscal_end": fiscal_end.to_numpy()}
+    )
+    earlier = rows.merge(periods, on="corp_code", how="inner")
+    earlier = earlier[earlier["_period_end"] < earlier["_fiscal_end"]]
+    previous_end = earlier.groupby("_row")["_period_end"].max()
+    gap_days = (rows.set_index("_row")["_fiscal_end"] - previous_end.reindex(rows["_row"]).to_numpy()).dt.days
+
+    multi = multi_period_year_periods(versions)
+    aggregated = np.array([key in multi for key in zip(corp_code, period_ym)], dtype=bool)
+    short = gap_days.lt(SUB_ANNUAL_PERIOD_DAYS).to_numpy() & ~aggregated
+    return aggregated, short
+
+
 def _mask_sub_annual_statements(
     statements: pd.DataFrame, disclosures: pd.DataFrame
 ) -> tuple[pd.DataFrame, dict[str, object]]:
@@ -1137,29 +1275,8 @@ def _mask_sub_annual_statements(
       short transition year): revenue and profits cover only that short period and are
       blanked; point-in-time items (assets, liabilities, equity, capital) stay.
     """
-    versions = annual_filing_versions(disclosures)
-    month_end = pd.offsets.MonthEnd(0)
-    periods = versions[["corp_code", "period_ym"]].drop_duplicates()
-    periods = pd.DataFrame(
-        {
-            "corp_code": periods["corp_code"].to_numpy(),
-            "_period_end": pd.to_datetime(periods["period_ym"], format="%Y%m") + month_end,
-        }
-    )
     out = statements.copy()
-    period_ym = out["basDt"].str.slice(0, 6)
-    fiscal_end = pd.to_datetime(period_ym, format="%Y%m", errors="coerce") + month_end
-    rows = pd.DataFrame(
-        {"_row": np.arange(len(out)), "corp_code": out["corp_code"].to_numpy(), "_fiscal_end": fiscal_end.to_numpy()}
-    )
-    earlier = rows.merge(periods, on="corp_code", how="inner")
-    earlier = earlier[earlier["_period_end"] < earlier["_fiscal_end"]]
-    previous_end = earlier.groupby("_row")["_period_end"].max()
-    gap_days = (rows.set_index("_row")["_fiscal_end"] - previous_end.reindex(rows["_row"]).to_numpy()).dt.days
-
-    multi = multi_period_year_periods(versions)
-    aggregated = np.array([key in multi for key in zip(out["corp_code"], period_ym)], dtype=bool)
-    short = gap_days.lt(SUB_ANNUAL_PERIOD_DAYS).to_numpy() & ~aggregated
+    aggregated, short = _sub_annual_flags(out["corp_code"], out["basDt"], disclosures)
     for column in RAW_VALUE_COLUMNS:
         out.loc[aggregated, column] = np.nan
     for column in FLOW_VALUE_COLUMNS:
@@ -1237,6 +1354,12 @@ def _financial_sector_flag(
         ),
     }
     return frame, diagnostics
+
+
+def _reporting_currency(events: pd.DataFrame) -> pd.Series:
+    if "curCd" not in events.columns:
+        return pd.Series(REPORTING_CURRENCY, index=events.index)
+    return events["curCd"].fillna("").astype(str).str.strip().replace("", REPORTING_CURRENCY)
 
 
 def _safe_ratio(numerator: pd.Series, denominator: pd.Series, *, positive: bool) -> pd.Series:
@@ -1418,12 +1541,201 @@ def _versioned_statement_events(
     return events.reset_index(drop=True), diagnostics
 
 
+# Unit-scale correction (DATA-027, --fix-unit-scale).
+UNIT_SCALE_BALANCE_ITEMS = (
+    "fundamental_total_assets",
+    "fundamental_total_liabilities",
+    "fundamental_total_equity",
+)
+UNIT_SCALE_BALANCE_COLUMNS = (*UNIT_SCALE_BALANCE_ITEMS, "fundamental_capital_stock")
+
+
+def _annual_comparatives(
+    xbrl_values: pd.DataFrame | None, quarterly_values: pd.DataFrame | None
+) -> pd.DataFrame:
+    """Comparative column (previous fiscal year) of each annual filing and statement.
+
+    Columns: rcept_no, statement, prior_end and {item}_prior for the balance-sheet
+    and flow items. Earlier filing versions come from their XBRL
+    (fundamental_xbrl_values.parquet); final filings from fnlttMultiAcnt annual rows
+    (fundamental_quarterly_values.parquet). XBRL wins when both have a filing.
+    """
+    items = (*UNIT_SCALE_BALANCE_ITEMS, *FLOW_VALUE_COLUMNS)
+    columns = ["rcept_no", "statement", "prior_end", *[f"{item}_prior" for item in items]]
+    parts = []
+    if xbrl_values is not None and "prior_end" in xbrl_values.columns:
+        xbrl = xbrl_values[xbrl_values["status"].astype(str).eq("ok")]
+        parts.append(xbrl.reindex(columns=columns))
+    if quarterly_values is not None:
+        annual = quarterly_values[
+            quarterly_values["source"].eq("multi_acnt")
+            & quarterly_values["status"].eq("ok")
+            & quarterly_values["reprt_code"].eq("11011")
+        ].rename(
+            columns={
+                "prior_balance_date": "prior_end",
+                **{f"{item}_prior_ytd": f"{item}_prior" for item in FLOW_VALUE_COLUMNS},
+            }
+        )
+        parts.append(annual.reindex(columns=columns))
+    if not parts:
+        return pd.DataFrame(columns=columns)
+    frame = pd.concat(parts, ignore_index=True)
+    for column in ("rcept_no", "statement", "prior_end"):
+        frame[column] = frame[column].fillna("").astype(str).str.strip()
+    frame = frame[frame["statement"].isin({"110", "120"}) & frame["rcept_no"].astype(bool)]
+    return frame.drop_duplicates(["rcept_no", "statement"], keep="first").reset_index(drop=True)
+
+
+def _fix_unit_scale(
+    events: pd.DataFrame, comparatives: pd.DataFrame
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Divide filings printed 1,000x or 1,000,000x too large back to won (DATA-027).
+
+    For every event (annual filing version), the filing's comparative column for the
+    previous fiscal year is compared with that year's values as known when the event
+    activates: the latest previous-year event already activated, after its own
+    correction. Fiscal years are processed in order so corrected values become the
+    reference for the next year. Balance-sheet items (with capital stock) and flow
+    items are compared separately, and one factor is applied to the whole filing
+    (dart_xbrl.filing_unit_factor); only scaled-up filings are divided.
+    """
+    ordered = events.copy().reset_index(drop=True)
+    year = pd.to_numeric(ordered["fundamental_financial_year"], errors="coerce")
+    activation = pd.to_datetime(ordered["activation_date"])
+    # A year reported in another currency is not a reference: a KRW/USD rate near 1,000
+    # would look like a unit error (DATA-029).
+    currency = _reporting_currency(ordered).to_numpy()
+    groups = {
+        "balance": (UNIT_SCALE_BALANCE_ITEMS, UNIT_SCALE_BALANCE_COLUMNS),
+        "flow": (FLOW_VALUE_COLUMNS, FLOW_VALUE_COLUMNS),
+    }
+    counts = {"checked": 0, "no_reference": 0, "no_comparative": 0, "period_mismatch": 0, "cross_statement": 0}
+    corrected: list[dict[str, object]] = []
+    filing_factors: dict[str, float] = {}
+    for current_year in sorted(year.dropna().unique()):
+        rows = np.flatnonzero(year.eq(current_year).to_numpy())
+        previous = np.flatnonzero(year.eq(current_year - 1).to_numpy())
+        left = pd.DataFrame(
+            {
+                "_row": rows,
+                "stock_code": ordered["stock_code"].to_numpy()[rows],
+                "_currency": currency[rows],
+                "_activation": activation.to_numpy()[rows],
+            }
+        ).sort_values(["_activation", "_row"], kind="mergesort")
+        right = pd.DataFrame(
+            {
+                "stock_code": ordered["stock_code"].to_numpy()[previous],
+                "_currency": currency[previous],
+                "_ref_activation": activation.to_numpy()[previous],
+                "_ref_basdt": ordered["basDt"].astype(str).to_numpy()[previous],
+                "_ref_order": previous,
+                "_ref_type": ordered["fundamental_statement_type"].to_numpy()[previous],
+                **{
+                    f"_ref_{item}": ordered[item].to_numpy(dtype="float64")[previous]
+                    for item in (*UNIT_SCALE_BALANCE_ITEMS, *FLOW_VALUE_COLUMNS)
+                },
+            }
+        ).sort_values(["_ref_activation", "_ref_basdt", "_ref_order"], kind="mergesort")
+        matched = pd.merge_asof(
+            left,
+            right,
+            left_on="_activation",
+            right_on="_ref_activation",
+            by=["stock_code", "_currency"],
+            direction="backward",
+            allow_exact_matches=True,
+        ).sort_values("_row")
+        found = matched["_ref_activation"].notna().to_numpy()
+        matched["rcept_no"] = ordered["rcept_no"].astype(str).to_numpy()[matched["_row"].to_numpy()]
+
+        def statement_code(values: pd.Series) -> pd.Series:
+            return pd.to_numeric(values, errors="coerce").fillna(0).astype(int).astype(str)
+
+        # The comparative of the reference's statement type; when the filing has none (the
+        # company moved between consolidated and separate statements), its own type.
+        # A 1,000x / 1,000,000x match within 10% does not happen by chance between the two.
+        own_type = statement_code(
+            pd.Series(ordered["fundamental_statement_type"].to_numpy()[matched["_row"].to_numpy()])
+        )
+        comparative_columns = [column for column in comparatives.columns if column not in ("rcept_no", "statement")]
+        same_type = matched.assign(statement=statement_code(matched["_ref_type"])).merge(
+            comparatives, on=["rcept_no", "statement"], how="left"
+        )
+        other_type = matched.assign(statement=own_type.to_numpy()).merge(
+            comparatives, on=["rcept_no", "statement"], how="left"
+        )
+        cross = same_type["prior_end"].isna() & other_type["prior_end"].notna()
+        same_type.loc[cross, comparative_columns] = other_type.loc[cross, comparative_columns]
+        counts["cross_statement"] += int((cross & found).sum())
+        matched = same_type
+        has_comparative = matched["prior_end"].notna().to_numpy()
+        same_period = has_comparative & matched["prior_end"].eq(matched["_ref_basdt"]).to_numpy()
+        usable = found & same_period
+        counts["no_reference"] += int((~found).sum())
+        counts["no_comparative"] += int((found & ~has_comparative).sum())
+        counts["period_mismatch"] += int((found & has_comparative & ~same_period).sum())
+        counts["checked"] += int(usable.sum())
+        if not usable.any():
+            continue
+        target_rows = matched["_row"].to_numpy()
+        detected: dict[str, np.ndarray] = {}
+        comparable: dict[str, np.ndarray] = {}
+        for name, (items, _) in groups.items():
+            comparative = matched[[f"{item}_prior" for item in items]].to_numpy(dtype="float64")
+            reference = matched[[f"_ref_{item}" for item in items]].to_numpy(dtype="float64")
+            detected[name] = np.where(usable, unit_scale_factors(comparative, reference), 1.0)
+            comparable[name] = usable & unit_scale_comparable(comparative, reference)
+        # One factor per filing: the balance sheet decides; flows follow it (DATA-027).
+        factor = filing_unit_factor(detected["balance"], comparable["balance"], detected["flow"])
+        scaled = factor != 1.0
+        decided = comparable["balance"] | comparable["flow"]
+        filing_factors.update(zip(ordered["rcept_no"].astype(str).to_numpy()[target_rows[decided]], factor[decided].tolist()))
+        for _, columns in groups.values():
+            for column in columns:
+                position = ordered.columns.get_loc(column)
+                ordered.iloc[target_rows[scaled], position] = (
+                    ordered.iloc[target_rows[scaled], position].to_numpy(dtype="float64") / factor[scaled]
+                )
+        for index in np.flatnonzero(scaled | (detected["flow"] != 1.0)):
+            row = target_rows[index]
+            corrected.append(
+                {
+                    "stock_code": str(ordered.at[row, "stock_code"]),
+                    "basDt": str(ordered.at[row, "basDt"]),
+                    "rcept_no": str(ordered.at[row, "rcept_no"]),
+                    "factor": float(factor[index]),
+                    "balance_factor": float(detected["balance"][index]),
+                    "flow_factor": float(detected["flow"][index]),
+                }
+            )
+    diagnostics = {
+        "rule": (
+            "a filing whose comparative column is 1,000x or 1,000,000x (median of items, "
+            "+/-10%, at least 2 items) the previous fiscal year known at activation is "
+            "divided by that factor; one factor per filing: the balance-sheet finding, the "
+            "flow finding only when the balance sheet cannot be compared (factor = applied, "
+            "balance_factor / flow_factor = found)"
+        ),
+        **counts,
+        "corrected_rows": int(sum(item["factor"] != 1.0 for item in corrected)),
+        "flagged_rows": len(corrected),
+        "corrected": corrected,
+        # Popped by main (not written to the report): the factor of every filing the check
+        # could decide, 1.0 included, for the annual reports of the quarterly events.
+        "_filing_factors": filing_factors,
+    }
+    return ordered, diagnostics
+
+
 def _build_fundamental_events(
     corp_map: pd.DataFrame,
     disclosures: pd.DataFrame,
     summary: pd.DataFrame,
     market_columns: pd.Index,
     xbrl_values: pd.DataFrame | None = None,
+    comparatives: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
     required_map = {"stock_code", "corp_code", "jurir_no"}
     missing_map = required_map - set(corp_map.columns)
@@ -1467,8 +1779,9 @@ def _build_fundamental_events(
     events = events.dropna(subset=["report_date"])
     # OpenDART provides the filing date but not a reliable market-time timestamp.
     events["activation_date"] = events["report_date"] + pd.Timedelta(days=1)
-    events, beginning_equity_diagnostics = _attach_beginning_total_equity(events)
-
+    unit_scale_diagnostics: dict[str, object] | None = None
+    if comparatives is not None:
+        events, unit_scale_diagnostics = _fix_unit_scale(events, comparatives)
     events["fundamental_operating_margin"] = _safe_ratio(
         events["fundamental_operating_profit"],
         events["fundamental_revenue"],
@@ -1494,6 +1807,13 @@ def _build_fundamental_events(
         events["fundamental_total_equity"],
         positive=True,
     )
+    currency = _reporting_currency(events)
+    foreign = currency.ne(REPORTING_CURRENCY)
+    events.loc[foreign, list(RAW_VALUE_COLUMNS)] = np.nan
+    # After the foreign amounts are removed, so the year after a foreign-currency year has no
+    # beginning equity either.
+    events, beginning_equity_diagnostics = _attach_beginning_total_equity(events)
+    events.loc[foreign.to_numpy(), "fundamental_beginning_total_equity"] = np.nan
     events["fundamental_available"] = 1.0
     events = events.sort_values(
         ["activation_date", "stock_code", "basDt", "rcept_dt", "rcept_no"]
@@ -1511,9 +1831,14 @@ def _build_fundamental_events(
         "separate_fallback_rows": int(events["fnclDcd"].eq("120").sum()),
         "beginning_total_equity": beginning_equity_diagnostics,
         "sub_annual_periods": sub_annual_diagnostics,
+        "non_krw_amount_rows": {
+            str(code): int(count) for code, count in currency[foreign].value_counts().sort_index().items()
+        },
     }
     if version_diagnostics is not None:
         diagnostics["filing_versions"] = version_diagnostics
+    if unit_scale_diagnostics is not None:
+        diagnostics["unit_scale"] = unit_scale_diagnostics
     return events, diagnostics
 
 
@@ -1555,15 +1880,8 @@ def _event_to_wide(
         activated (see _drop_superseded_periods).
     """
     if keep_missing or period_column is not None:
-        return _event_to_wide_latest_event(
-            events,
-            value_column=value_column,
-            index=index,
-            columns=columns,
-            dtype=dtype,
-            keep_missing=keep_missing,
-            period_column=period_column,
-        )
+        rows = _latest_event_rows(events, index, columns, period_column, None if keep_missing else value_column)
+        return _values_of_rows(events, value_column, rows, index=index, columns=columns, dtype=dtype)
     selected = events[["activation_date", "stock_code", value_column]].dropna(
         subset=[value_column]
     )
@@ -1580,52 +1898,90 @@ def _event_to_wide(
     return wide.astype(dtype)
 
 
-def _event_to_wide_latest_event(
+def _latest_event_rows(
     events: pd.DataFrame,
-    *,
-    value_column: str,
     index: pd.DatetimeIndex,
     columns: pd.Index,
-    dtype: str,
-    keep_missing: bool,
     period_column: str | None,
-) -> pd.DataFrame:
-    keep_columns = ["activation_date", "stock_code", value_column]
-    if period_column is not None and period_column not in keep_columns:
-        keep_columns.append(period_column)
-    selected = events[keep_columns].copy()
+    required_column: str | None = None,
+) -> np.ndarray:
+    """Per day and stock: the row number in events of the latest event, -1 before the first.
+
+    period_column: see _event_to_wide. required_column: events without this value are skipped."""
+    keys = list(dict.fromkeys(["stock_code", "activation_date", *([period_column] if period_column is not None else [])]))
+    extra = [required_column] if required_column is not None and required_column not in keys else []
+    selected = events[[*keys, *extra]].assign(_event_row=np.arange(len(events)))
     selected = selected[selected["activation_date"].notna()]
     if period_column is not None:
         selected = _drop_superseded_periods(selected, period_column)
-    if not keep_missing:
-        selected = selected.dropna(subset=[value_column])
+    if required_column is not None:
+        selected = selected.dropna(subset=[required_column])
     if selected.empty:
-        return pd.DataFrame(np.nan, index=index, columns=columns, dtype=dtype)
-    sort_columns = ["stock_code", "activation_date"]
-    if period_column is not None:
-        sort_columns.append(period_column)
+        return np.full((len(index), len(columns)), -1, dtype="int32")
     # One event per stock and day: the newest period (stable order otherwise).
-    selected = selected.sort_values(sort_columns, kind="mergesort").drop_duplicates(
+    selected = selected.sort_values(keys, kind="mergesort").drop_duplicates(
         ["activation_date", "stock_code"], keep="last"
     )
-    values = pd.to_numeric(selected[value_column], errors="coerce").to_numpy(dtype="float64")
-    selected = selected.assign(_event_position=np.arange(len(selected), dtype="float64"))
-    # Forward-fill the position of the latest event, then look its value up, so
-    # a missing value in the latest event stays missing.
-    position_frame = selected.pivot(
-        index="activation_date", columns="stock_code", values="_event_position"
-    ).sort_index()
-    combined_index = index.union(pd.DatetimeIndex(position_frame.index)).sort_values()
-    positions = (
-        position_frame.reindex(combined_index)
-        .ffill()
-        .reindex(index=index, columns=columns)
-        .to_numpy(dtype="float64")
-    )
-    out = np.full(positions.shape, np.nan, dtype="float64")
-    known = ~np.isnan(positions)
-    out[known] = values[positions[known].astype("int64")]
-    return pd.DataFrame(out, index=index, columns=columns).astype(dtype)
+    rows = selected.pivot(index="activation_date", columns="stock_code", values="_event_row").sort_index()
+    combined_index = index.union(pd.DatetimeIndex(rows.index)).sort_values()
+    rows = rows.astype("float64").reindex(combined_index).ffill().reindex(index=index, columns=columns)
+    return rows.fillna(-1).to_numpy(dtype="int32")
+
+
+def _values_of_rows(
+    events: pd.DataFrame, value_column: str, rows: np.ndarray, *, index: pd.DatetimeIndex, columns: pd.Index, dtype: str
+) -> pd.DataFrame:
+    """The value of each cell's event; a missing value in the latest event stays missing."""
+    values = pd.to_numeric(events[value_column], errors="coerce").to_numpy(dtype="float64")
+    # Row -1 (no event yet) reads the added last value.
+    return pd.DataFrame(np.append(values, np.nan).astype(dtype)[rows], index=index, columns=columns)
+
+
+def _cache_used_events(events: pd.DataFrame, period_column: str) -> pd.Series:
+    """Events the frames use with keep_missing and period_column (the steps of
+    _latest_event_rows): not superseded by a newer period, newest period of the day."""
+    selected = events.loc[events["activation_date"].notna(), ["activation_date", "stock_code", period_column]]
+    selected = _drop_superseded_periods(selected, period_column)
+    selected = selected.sort_values(
+        ["stock_code", "activation_date", period_column], kind="mergesort"
+    ).drop_duplicates(["activation_date", "stock_code"], keep="last")
+    return pd.Series(events.index.isin(selected.index), index=events.index)
+
+
+def _write_event_tables(out_dir: Path, tables: dict[str, pd.DataFrame | None]) -> dict[str, int]:
+    """Write the filing-level event tables; a table not built in this run is removed so an old
+    file is not mistaken for the current one."""
+    event_dir = out_dir / EVENT_TABLE_DIR
+    event_dir.mkdir(parents=True, exist_ok=True)
+    rows: dict[str, int] = {}
+    for name in EVENT_TABLE_COLUMNS:
+        path = event_dir / f"{name}.parquet"
+        table = tables.get(name)
+        if table is None:
+            if path.exists():
+                path.unlink()
+            continue
+        table.reset_index(drop=True).to_parquet(path)
+        rows[name] = len(table)
+        print(f"wrote: {path}")
+    return rows
+
+
+def _remove_old_fact_frames(out_dir: Path, fact_columns: list[str]) -> list[Path]:
+    """Delete fact-item frames not built this run (items dropped from --fact-items), so they
+    are not read as current."""
+    removed = []
+    for path in sorted(out_dir.glob(f"{FACT_COLUMN_PREFIX}*.parquet")):
+        if path.stem not in fact_columns:
+            path.unlink()
+            removed.append(path)
+            print(f"removed: {path}")
+    return removed
+
+
+def _event_table(events: pd.DataFrame, name: str, extra: list[str] | None = None) -> pd.DataFrame:
+    columns = [column for column in [*EVENT_TABLE_COLUMNS[name], *(extra or [])] if column in events.columns]
+    return events[columns].copy()
 
 
 def _common_share_flag(
@@ -1710,327 +2066,370 @@ def _write_report(
     )
 
 
-def main() -> int:
-    args = parse_args()
-    raw_dir = _resolve(args.raw_dir)
-    source_cache_dir = _resolve(args.source_cache_dir)
-    out_dir = _resolve(args.out_dir) if args.out_dir else source_cache_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
+def _source_time_problems(times: dict[str, str], sources: list[str]) -> list[str]:
+    """Sources older than the disclosure list, or a summary newer than it, beyond
+    SOURCE_TIME_TOLERANCE."""
+    listed = times.get("disclosures")
+    if not listed:
+        return ["disclosures: no download time"]
+    listed_at = pd.Timestamp(listed)
+    problems = []
+    for source in sources:
+        value = times.get(source)
+        if not value:
+            problems.append(f"{source}: no download time")
+            continue
+        at = pd.Timestamp(value)
+        if at < listed_at - SOURCE_TIME_TOLERANCE:
+            problems.append(f"{source} {value} is older than the disclosure list {listed}")
+        elif source == "summary" and at > listed_at + SOURCE_TIME_TOLERANCE:
+            problems.append(f"{source} {value} is newer than the disclosure list {listed}")
+    return problems
 
-    index, columns = _load_calendar(source_cache_dir, args.start, args.end)
-    corp_map, disclosures, summary = _load_raw_frames(raw_dir)
-    xbrl_values = (
-        pd.read_parquet(_required_path(raw_dir / XBRL_VALUES_FILE))
-        if args.use_xbrl_versions
-        else None
-    )
-    events, diagnostics = _build_fundamental_events(
-        corp_map, disclosures, summary, columns, xbrl_values=xbrl_values
-    )
-    if events.empty:
-        raise ValueError("No point-in-time fundamental events matched the source-cache universe")
-    stock_issuance_events: pd.DataFrame | None = None
-    stock_issuance_diagnostics: dict[str, object] | None = None
+
+def _check_source_times(raw_dir: Path, args: argparse.Namespace) -> dict[str, object]:
+    path = raw_dir / DOWNLOAD_REPORT_FILE
+    report = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    times = dict(report.get(SOURCE_REFRESH_KEY) or {})
+    sources = ["summary"]
+    if args.use_xbrl_versions:
+        sources.append("xbrl_versions")
     if args.include_stock_issuance:
-        stock_issuance_events, stock_issuance_diagnostics = (
-            _build_stock_issuance_events(
-                stock_issuance=_load_stock_issuance(raw_dir),
-                corp_map=corp_map,
-                raw_dir=raw_dir,
-                index=index,
-                market_columns=columns,
-            )
-        )
-        if stock_issuance_events.empty:
-            raise ValueError(
-                "No point-in-time stock-issuance events matched the source-cache universe"
-            )
-    dividend_events: pd.DataFrame | None = None
-    dividend_payment_rows: pd.DataFrame | None = None
-    dividend_covered_codes: set[str] = set()
-    dividend_diagnostics: dict[str, object] | None = None
+        sources.append("stock_issuance")
     if args.include_dividends:
-        (
-            dividend_events,
-            dividend_payment_rows,
-            dividend_covered_codes,
-            dividend_diagnostics,
-        ) = _build_dividend_events(
-            stock_dividends=_load_stock_dividends(raw_dir),
-            corp_map=corp_map,
-            raw_dir=raw_dir,
-            index=index,
-            market_columns=columns,
+        sources.append("stock_dividends")
+    if args.include_quarterly:
+        sources.append("quarterly")
+    problems = _source_time_problems(times, sources)
+    if problems and not args.allow_source_time_mismatch:
+        raise ValueError(
+            "Raw sources were not downloaded together with the disclosure list: "
+            + "; ".join(problems)
+            + ". Run update_kr_stock_fundamentals.py with the same --include-* options "
+            "(or pass --allow-source-time-mismatch)."
         )
-        if not dividend_covered_codes:
-            raise ValueError(
-                "No stock-dividend source coverage matched the source-cache universe"
-            )
+    for problem in problems:
+        print(f"warning: {problem}")
+    return {"times": {source: times.get(source) for source in ["disclosures", *sources]},
+            "problems": problems}
 
-    frame_stats: dict[str, dict[str, int]] = {}
-    common_flag = _common_share_flag(corp_map, index=index, columns=columns)
-    common_flag.to_parquet(out_dir / "common_share_flag.parquet")
-    frame_stats["common_share_flag"] = {
-        "rows": int(common_flag.shape[0]),
-        "columns": int(common_flag.shape[1]),
-        "non_null": int(common_flag.notna().sum().sum()),
-    }
-    print(f"wrote: {out_dir / 'common_share_flag.parquet'}")
 
-    if args.include_financial_sector_flag:
-        industry_id = pd.read_parquet(_required_path(source_cache_dir / "industry_id.parquet"))
-        industry_id.index = pd.to_datetime(industry_id.index).normalize()
-        industry_id.columns = [_normalize_code(column) for column in industry_id.columns]
-        industry_labels = json.loads(
-            _required_path(source_cache_dir / "industry_labels.json").read_text(encoding="utf-8")
-        )
-        financial_flag, diagnostics["financial_sector_flag"] = _financial_sector_flag(
-            corp_map, industry_id, industry_labels, index=index, columns=columns
-        )
-        financial_flag.to_parquet(out_dir / FINANCIAL_SECTOR_FLAG_FILE)
-        frame_stats["financial_sector_flag"] = {
-            "rows": int(financial_flag.shape[0]),
-            "columns": int(financial_flag.shape[1]),
-            "non_null": int(financial_flag.notna().sum().sum()),
-        }
-        print(f"wrote: {out_dir / FINANCIAL_SECTOR_FLAG_FILE}")
+class FrameWriter:
+    """Writes the daily frames of one build and keeps the size of each for the report."""
 
-    value_columns = list(DEFAULT_EVENT_COLUMNS)
-    if args.include_absolute:
-        value_columns.extend(RAW_VALUE_COLUMNS)
-        value_columns.extend(DERIVED_ABSOLUTE_EVENT_COLUMNS)
-    for value_column in value_columns:
-        frame = _event_to_wide(
-            events,
-            value_column=value_column,
-            index=index,
-            columns=columns,
-            keep_missing=True,
-            period_column="basDt",
-        )
-        frame.to_parquet(out_dir / f"{value_column}.parquet")
-        frame_stats[value_column] = {
+    def __init__(self, out_dir: Path, index: pd.DatetimeIndex, columns: pd.Index) -> None:
+        self.out_dir = out_dir
+        self.index = index
+        self.columns = columns
+        self.stats: dict[str, dict[str, int]] = {}
+        self._latest: tuple[pd.DataFrame, str, np.ndarray] | None = None
+
+    def save(self, name: str, frame: pd.DataFrame) -> None:
+        path = self.out_dir / f"{name}.parquet"
+        frame.to_parquet(path)
+        self.stats[name] = {
             "rows": int(frame.shape[0]),
             "columns": int(frame.shape[1]),
             "non_null": int(frame.notna().sum().sum()),
         }
-        print(f"wrote: {out_dir / f'{value_column}.parquet'}")
+        print(f"wrote: {path}")
 
+    def wide(self, events: pd.DataFrame, value_column: str, **options) -> pd.DataFrame:
+        return _event_to_wide(events, value_column=value_column, index=self.index, columns=self.columns, **options)
+
+    def latest(self, events: pd.DataFrame, value_column: str, *, period_column: str, dtype: str = "float32") -> pd.DataFrame:
+        """wide() with keep_missing=True. Which event is the latest does not depend on the value column,
+        so frames made one after another from the same events find it once."""
+        if self._latest is None or self._latest[0] is not events or self._latest[1] != period_column:
+            self._latest = None  # Free the old rows before the new ones are made.
+            self._latest = (events, period_column, _latest_event_rows(events, self.index, self.columns, period_column))
+        return _values_of_rows(
+            events, value_column, self._latest[2], index=self.index, columns=self.columns, dtype=dtype)
+
+
+def _read_cache_frame(source_cache_dir: Path, name: str) -> pd.DataFrame:
+    frame = pd.read_parquet(_required_path(source_cache_dir / f"{name}.parquet"))
+    frame.index = pd.to_datetime(frame.index).normalize()
+    frame.columns = [_normalize_code(column) for column in frame.columns]
+    return frame
+
+
+def _load_comparatives(raw_dir: Path, xbrl_values: pd.DataFrame | None) -> pd.DataFrame:
+    """Prior-year values of later filings, the reference for the unit-scale fix."""
+    if xbrl_values is None:
+        raise ValueError("--fix-unit-scale needs --use-xbrl-versions")
+    if "prior_end" not in xbrl_values.columns:
+        raise ValueError(
+            f"{XBRL_VALUES_FILE} has no prior columns; re-parse it with "
+            "update_kr_stock_fundamentals.py --xbrl-versions-only --reparse-xbrl"
+        )
+    return _annual_comparatives(
+        xbrl_values, pd.read_parquet(_required_path(raw_dir / QUARTERLY_VALUES_FILE))
+    )
+
+
+def _annual_fact_values(
+    events: pd.DataFrame, disclosures: pd.DataFrame, facts_dir: Path, fact_items: dict[str, str]
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """The --fact-items values of each annual event."""
+    if not events.index.is_unique:
+        raise RuntimeError("annual events need a unique index to attach fact items")
+    facts = load_annual_facts(facts_dir, fact_tags_needed(fact_items))
+    aggregated, short = _sub_annual_flags(events["corp_code"], events["basDt"], disclosures)
+    split_rows = prior_xbrl_rows = calc_pairs = equity_split_rows = None
+    if OWNERS_EQUITY_TAG in fact_items.values():
+        equity_split_rows = load_annual_split_rows(facts_dir, sheets=EQUITY_SPLIT_SHEETS)
+    if OWNERS_NET_INCOME_TAG in fact_items.values():
+        split_rows = load_annual_split_rows(facts_dir)
+        prior_xbrl_rows = load_annual_xbrl_rows(facts_dir, set(split_rows["tag"]))
+        calc_pairs = load_annual_calc_pairs(facts_dir)
+    values, diagnostics = attach_annual_facts(
+        events,
+        facts,
+        fact_items,
+        flow_mask=aggregated | short,
+        foreign=_reporting_currency(events).ne(REPORTING_CURRENCY).to_numpy(),
+        split_rows=split_rows,
+        prior_xbrl_rows=prior_xbrl_rows,
+        calc_pairs=calc_pairs,
+        equity_split_rows=equity_split_rows,
+    )
+    diagnostics["facts_dir"] = str(facts_dir)
+    return values, diagnostics
+
+
+def _write_stock_issuance_frames(
+    writer: FrameWriter, source_cache_dir: Path, stock_issuance_events: pd.DataFrame, annual_events: pd.DataFrame
+) -> dict[str, object]:
+    """Share counts, outstanding market cap and net share supply. Returns the net-supply diagnostics."""
+    index, columns = writer.index, writer.columns
+    available_column = "fundamental_outstanding_share_available"
+    outstanding_available = writer.wide(stock_issuance_events, available_column, dtype="float32")
+    writer.save(available_column, outstanding_available)
+
+    dependent_columns = {
+        "fundamental_treasury_shares",
+        "fundamental_outstanding_shares",
+        "fundamental_treasury_share_ratio",
+        "fundamental_outstanding_share_ratio",
+    }
+    outstanding_ratio: pd.DataFrame | None = None
+    for value_column, dtype in STOCK_ISSUANCE_EVENT_COLUMNS.items():
+        if value_column == available_column:
+            continue
+        frame = writer.wide(stock_issuance_events, value_column, dtype=dtype)
+        if value_column in dependent_columns:
+            frame = frame.where(outstanding_available.eq(1.0))
+        writer.save(value_column, frame)
+        if value_column == "fundamental_outstanding_share_ratio":
+            outstanding_ratio = frame
+    if outstanding_ratio is None:
+        raise RuntimeError("Outstanding-share ratio frame was not generated")
+
+    market_cap = _read_cache_frame(source_cache_dir, "market_cap").reindex(index=index, columns=columns)
+    writer.save("fundamental_outstanding_market_cap", market_cap.mul(outstanding_ratio.astype("float64")))
+
+    trade_price = _read_cache_frame(source_cache_dir, "trade_price").reindex(index=index, columns=columns)
+    split_adjusted_issued_shares = (
+        market_cap.div(trade_price.where(trade_price.gt(0.0)))
+        .replace([np.inf, -np.inf], np.nan)
+        .astype("float32")
+    )
+    change, available, diagnostics = _build_latest_fy_net_share_supply_frames(
+        annual_events=annual_events,
+        stock_issuance_events=stock_issuance_events,
+        split_adjusted_issued_shares=split_adjusted_issued_shares,
+        index=index,
+        columns=columns,
+    )
+    writer.save("fundamental_net_share_supply_latest_fy_change", change)
+    writer.save("fundamental_net_share_supply_latest_fy_available", available)
+    return diagnostics
+
+
+def _write_dividend_frames(
+    writer: FrameWriter,
+    dividend_events: pd.DataFrame,
+    payment_rows: pd.DataFrame,
+    covered_codes: set[str],
+    annual_events: pd.DataFrame,
+) -> dict[str, object]:
+    """Trailing-year and latest-fiscal-year cash dividends. Returns the latest-year diagnostics."""
+    grid = {"covered_codes": covered_codes, "index": writer.index, "columns": writer.columns}
+    amount, available = _build_dividend_ttm_frames(events=dividend_events, **grid)
+    writer.save("fundamental_cash_dividend_ttm_amount_proxy", amount)
+    obsolete_per_share_path = writer.out_dir / "fundamental_cash_dividend_ttm_per_share.parquet"
+    if obsolete_per_share_path.exists():
+        obsolete_per_share_path.unlink()
+        print(f"removed obsolete: {obsolete_per_share_path}")
+    writer.save("fundamental_cash_dividend_available", available)
+
+    amount, available, diagnostics = _build_dividend_latest_fy_frames(
+        payment_rows=payment_rows, annual_events=annual_events, **grid
+    )
+    writer.save("fundamental_cash_dividend_latest_fy_amount_proxy", amount)
+    writer.save("fundamental_cash_dividend_latest_fy_available", available)
+    return diagnostics
+
+
+def _quarterly_fact_inputs(facts_dir: Path, fact_items: dict[str, str]) -> dict[str, object]:
+    """Everything build_quarterly_events needs for the --fact-items columns."""
+    inputs: dict[str, object] = {
+        "facts": load_annual_facts(facts_dir, fact_tags_needed(fact_items), QUARTERLY_FACT_REPORTS),
+        "items": fact_items,
+    }
+    if OWNERS_EQUITY_TAG in fact_items.values():
+        inputs["equity_split_rows"] = load_annual_split_rows(
+            facts_dir, QUARTERLY_FACT_REPORTS, sheets=EQUITY_SPLIT_SHEETS
+        )
+    if OWNERS_NET_INCOME_TAG in fact_items.values():
+        for suffix, value_column in (("", "value"), ("_prior", "value_prior")):
+            quarterly_split = load_annual_split_rows(facts_dir, QUARTERLY_FACT_REPORTS, value_column)
+            inputs.update({
+                f"split_rows{suffix}": quarterly_split,
+                f"prior_xbrl_rows{suffix}": load_annual_xbrl_rows(
+                    facts_dir, set(quarterly_split["tag"]), QUARTERLY_FACT_REPORTS, value_column
+                ),
+                f"calc_pairs{suffix}": load_annual_calc_pairs(facts_dir, QUARTERLY_FACT_REPORTS, value_column),
+            })
+    return inputs
+
+
+def _annual_unit_reference(events: pd.DataFrame, filing_factors: dict) -> dict[str, object]:
+    """Corrected annual values as the quarterly balance-sheet reference, and the annual
+    factor for annual reports (DATA-032)."""
+    return {
+        "events": pd.DataFrame({
+            "stock_code": events["stock_code"].astype(str).to_numpy(),
+            "statement": events["fnclDcd"].astype(str).to_numpy(),
+            "currency": _reporting_currency(events).to_numpy(),
+            "prior_balance_date": pd.to_datetime(events["basDt"].astype(str), format="%Y%m%d").to_numpy(),
+            "activation_date": pd.to_datetime(events["activation_date"]).to_numpy(),
+            **{item: events[item].to_numpy(dtype="float64") for item in UNIT_SCALE_BALANCE_ITEMS},
+        }),
+        "factors": filing_factors,
+    }
+
+
+def _full_year_reports(events: pd.DataFrame, disclosures: pd.DataFrame) -> pd.DataFrame:
+    """Annual reports the quarterly source lacks (FY2015 finals and corrections, DATA-034), from
+    the annual events. Periods that are not one full fiscal year are left out: the added rows have
+    no period start, so the quarterly path would treat them as full years (facts included)."""
+    aggregated, short = _sub_annual_flags(events["corp_code"], events["basDt"], disclosures)
+    full_year = ~(np.asarray(aggregated) | np.asarray(short))
+    return annual_report_rows(events[full_year], _reporting_currency(events)[full_year])
+
+
+def main() -> int:
+    args = parse_args()
+    raw_dir = _resolve(args.raw_dir)
+    source_times = _check_source_times(raw_dir, args)
+    source_cache_dir = _resolve(args.source_cache_dir)
+    out_dir = _resolve(args.out_dir) if args.out_dir else source_cache_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Point-in-time events of every source. Nothing is written until all of them are built.
+    index, columns = _load_calendar(source_cache_dir, args.start, args.end)
+    corp_map, disclosures, summary = _load_raw_frames(raw_dir)
+    xbrl_values = pd.read_parquet(_required_path(raw_dir / XBRL_VALUES_FILE)) if args.use_xbrl_versions else None
+    comparatives = _load_comparatives(raw_dir, xbrl_values) if args.fix_unit_scale else None
+    events, diagnostics = _build_fundamental_events(
+        corp_map, disclosures, summary, columns, xbrl_values=xbrl_values, comparatives=comparatives
+    )
+    if events.empty:
+        raise ValueError("No point-in-time fundamental events matched the source-cache universe")
+    annual_filing_factors = (diagnostics.get("unit_scale") or {}).pop("_filing_factors", {})
+    diagnostics["source_times"] = source_times
+    fact_items = parse_fact_items(args.fact_items)
+    facts_dir = _resolve(args.facts_dir) if args.facts_dir else raw_dir / FACTS_DIR
+    fact_columns: list[str] = []
+    if fact_items:
+        fact_values, diagnostics["fact_items"] = _annual_fact_values(events, disclosures, facts_dir, fact_items)
+        events = events.join(fact_values)
+        fact_columns = list(fact_values.columns)
+    listing = {"corp_map": corp_map, "raw_dir": raw_dir, "index": index, "market_columns": columns}
+    stock_issuance_events: pd.DataFrame | None = None
+    stock_issuance_diagnostics: dict[str, object] | None = None
+    if args.include_stock_issuance:
+        stock_issuance_events, stock_issuance_diagnostics = _build_stock_issuance_events(
+            stock_issuance=_load_stock_issuance(raw_dir), **listing
+        )
+        if stock_issuance_events.empty:
+            raise ValueError("No point-in-time stock-issuance events matched the source-cache universe")
+    dividend_payment_rows: pd.DataFrame | None = None
+    dividend_diagnostics: dict[str, object] | None = None
+    if args.include_dividends:
+        dividend_events, dividend_payment_rows, dividend_covered_codes, dividend_diagnostics = _build_dividend_events(
+            stock_dividends=_load_stock_dividends(raw_dir), **listing
+        )
+        if not dividend_covered_codes:
+            raise ValueError("No stock-dividend source coverage matched the source-cache universe")
+
+    # 2. Daily frames.
+    writer = FrameWriter(out_dir, index, columns)
+    writer.save("common_share_flag", _common_share_flag(corp_map, index=index, columns=columns))
+    if args.include_financial_sector_flag:
+        industry_labels = json.loads(
+            _required_path(source_cache_dir / "industry_labels.json").read_text(encoding="utf-8")
+        )
+        financial_flag, diagnostics["financial_sector_flag"] = _financial_sector_flag(
+            corp_map, _read_cache_frame(source_cache_dir, "industry_id"), industry_labels, index=index, columns=columns
+        )
+        writer.save(Path(FINANCIAL_SECTOR_FLAG_FILE).stem, financial_flag)
+    value_columns = list(DEFAULT_EVENT_COLUMNS)
+    if args.include_absolute:
+        value_columns += [*RAW_VALUE_COLUMNS, *DERIVED_ABSOLUTE_EVENT_COLUMNS]
+    for value_column in value_columns:
+        writer.save(value_column, writer.latest(events, value_column, period_column="basDt"))
+    for value_column in fact_columns:
+        writer.save(value_column, writer.latest(events, value_column, period_column="basDt", dtype="float64"))
     if stock_issuance_events is not None:
-        outstanding_available = _event_to_wide(
-            stock_issuance_events,
-            value_column="fundamental_outstanding_share_available",
-            index=index,
-            columns=columns,
-            dtype="float32",
-        )
-        outstanding_available_path = (
-            out_dir / "fundamental_outstanding_share_available.parquet"
-        )
-        outstanding_available.to_parquet(outstanding_available_path)
-        frame_stats["fundamental_outstanding_share_available"] = {
-            "rows": int(outstanding_available.shape[0]),
-            "columns": int(outstanding_available.shape[1]),
-            "non_null": int(outstanding_available.notna().sum().sum()),
-        }
-        print(f"wrote: {outstanding_available_path}")
+        stock_issuance_diagnostics["latest_fiscal_year"] = _write_stock_issuance_frames(
+            writer, source_cache_dir, stock_issuance_events, events)
+    if args.include_dividends:
+        dividend_diagnostics["latest_fiscal_year"] = _write_dividend_frames(
+            writer, dividend_events, dividend_payment_rows, dividend_covered_codes, events)
 
-        dependent_columns = {
-            "fundamental_treasury_shares",
-            "fundamental_outstanding_shares",
-            "fundamental_treasury_share_ratio",
-            "fundamental_outstanding_share_ratio",
-        }
-        outstanding_ratio: pd.DataFrame | None = None
-        for value_column, dtype in STOCK_ISSUANCE_EVENT_COLUMNS.items():
-            if value_column == "fundamental_outstanding_share_available":
-                continue
-            frame = _event_to_wide(
-                stock_issuance_events,
-                value_column=value_column,
-                index=index,
-                columns=columns,
-                dtype=dtype,
-            )
-            if value_column in dependent_columns:
-                frame = frame.where(outstanding_available.eq(1.0))
-            frame.to_parquet(out_dir / f"{value_column}.parquet")
-            frame_stats[value_column] = {
-                "rows": int(frame.shape[0]),
-                "columns": int(frame.shape[1]),
-                "non_null": int(frame.notna().sum().sum()),
-            }
-            print(f"wrote: {out_dir / f'{value_column}.parquet'}")
-            if value_column == "fundamental_outstanding_share_ratio":
-                outstanding_ratio = frame
+    quarterly_fact_columns: list[str] = []
+    if args.include_quarterly:
+        quarterly_events, diagnostics["quarterly"] = build_quarterly_events(
+            pd.read_parquet(_required_path(raw_dir / QUARTERLY_VALUES_FILE)),
+            xbrl_values,
+            disclosures,
+            columns,
+            fact_inputs=_quarterly_fact_inputs(facts_dir, fact_items) if fact_items else None,
+            annual_unit_reference=(
+                _annual_unit_reference(events, annual_filing_factors) if args.fix_unit_scale else None),
+            annual_reports=_full_year_reports(events, disclosures),
+        )
+        quarterly_fact_columns = list(diagnostics["quarterly"].get("fact_items", {}).get("columns", []))
+        for value_column in [*QUARTERLY_FRAMES, *quarterly_fact_columns]:
+            wide_type = "float64" if value_column in {*FLOAT64_FRAMES, *quarterly_fact_columns} else "float32"
+            writer.save(value_column, writer.latest(
+                quarterly_events, value_column, period_column="period_end", dtype=wide_type))
+    _remove_old_fact_frames(out_dir, [*fact_columns, *quarterly_fact_columns])
 
-        if outstanding_ratio is None:
-            raise RuntimeError("Outstanding-share ratio frame was not generated")
-        market_cap = pd.read_parquet(
-            _required_path(source_cache_dir / "market_cap.parquet")
+    # 3. Event tables and the report.
+    annual_table = _event_table(events, "annual", fact_columns)
+    annual_table["used_in_cache"] = _cache_used_events(events, "basDt")
+    event_tables: dict[str, pd.DataFrame | None] = {
+        "annual": annual_table,
+        "quarterly": None,
+        "shares": None if stock_issuance_events is None else _event_table(stock_issuance_events, "shares"),
+        "dividends": None if dividend_payment_rows is None else _event_table(dividend_payment_rows, "dividends"),
+    }
+    if args.include_quarterly:
+        quarterly_table = _event_table(
+            quarterly_events,
+            "quarterly",
+            [
+                *(column for column in QUARTERLY_FRAMES if column not in {"fundamental_q_period_end", "fundamental_q_available"}),
+                *quarterly_fact_columns,
+            ],
         )
-        market_cap.index = pd.to_datetime(market_cap.index).normalize()
-        market_cap.columns = [_normalize_code(column) for column in market_cap.columns]
-        market_cap = market_cap.reindex(index=index, columns=columns)
-        outstanding_market_cap = market_cap.mul(
-            outstanding_ratio.astype("float64")
-        )
-        outstanding_market_cap_path = (
-            out_dir / "fundamental_outstanding_market_cap.parquet"
-        )
-        outstanding_market_cap.to_parquet(outstanding_market_cap_path)
-        frame_stats["fundamental_outstanding_market_cap"] = {
-            "rows": int(outstanding_market_cap.shape[0]),
-            "columns": int(outstanding_market_cap.shape[1]),
-            "non_null": int(outstanding_market_cap.notna().sum().sum()),
-        }
-        print(f"wrote: {outstanding_market_cap_path}")
-
-        trade_price = pd.read_parquet(
-            _required_path(source_cache_dir / "trade_price.parquet")
-        )
-        trade_price.index = pd.to_datetime(trade_price.index).normalize()
-        trade_price.columns = [
-            _normalize_code(column) for column in trade_price.columns
-        ]
-        trade_price = trade_price.reindex(index=index, columns=columns)
-        split_adjusted_issued_shares = (
-            market_cap.div(trade_price.where(trade_price.gt(0.0)))
-            .replace([np.inf, -np.inf], np.nan)
-            .astype("float32")
-        )
-        (
-            latest_fy_share_supply_change,
-            latest_fy_share_supply_available,
-            latest_fy_share_supply_diagnostics,
-        ) = _build_latest_fy_net_share_supply_frames(
-            annual_events=events,
-            stock_issuance_events=stock_issuance_events,
-            split_adjusted_issued_shares=(
-                split_adjusted_issued_shares
-            ),
-            index=index,
-            columns=columns,
-        )
-        latest_fy_share_supply_change_path = (
-            out_dir
-            / "fundamental_net_share_supply_latest_fy_change.parquet"
-        )
-        latest_fy_share_supply_change.to_parquet(
-            latest_fy_share_supply_change_path
-        )
-        frame_stats["fundamental_net_share_supply_latest_fy_change"] = {
-            "rows": int(latest_fy_share_supply_change.shape[0]),
-            "columns": int(latest_fy_share_supply_change.shape[1]),
-            "non_null": int(
-                latest_fy_share_supply_change.notna().sum().sum()
-            ),
-        }
-        print(f"wrote: {latest_fy_share_supply_change_path}")
-
-        latest_fy_share_supply_available_path = (
-            out_dir
-            / "fundamental_net_share_supply_latest_fy_available.parquet"
-        )
-        latest_fy_share_supply_available.to_parquet(
-            latest_fy_share_supply_available_path
-        )
-        frame_stats["fundamental_net_share_supply_latest_fy_available"] = {
-            "rows": int(latest_fy_share_supply_available.shape[0]),
-            "columns": int(latest_fy_share_supply_available.shape[1]),
-            "non_null": int(
-                latest_fy_share_supply_available.notna().sum().sum()
-            ),
-        }
-        print(f"wrote: {latest_fy_share_supply_available_path}")
-        if stock_issuance_diagnostics is not None:
-            stock_issuance_diagnostics["latest_fiscal_year"] = (
-                latest_fy_share_supply_diagnostics
-            )
-
-    if dividend_events is not None:
-        dividend_amount_ttm, dividend_available = _build_dividend_ttm_frames(
-            events=dividend_events,
-            covered_codes=dividend_covered_codes,
-            index=index,
-            columns=columns,
-        )
-        dividend_amount_ttm_path = (
-            out_dir / "fundamental_cash_dividend_ttm_amount_proxy.parquet"
-        )
-        dividend_amount_ttm.to_parquet(dividend_amount_ttm_path)
-        frame_stats["fundamental_cash_dividend_ttm_amount_proxy"] = {
-            "rows": int(dividend_amount_ttm.shape[0]),
-            "columns": int(dividend_amount_ttm.shape[1]),
-            "non_null": int(dividend_amount_ttm.notna().sum().sum()),
-        }
-        print(f"wrote: {dividend_amount_ttm_path}")
-        obsolete_per_share_path = (
-            out_dir / "fundamental_cash_dividend_ttm_per_share.parquet"
-        )
-        if obsolete_per_share_path.exists():
-            obsolete_per_share_path.unlink()
-            print(f"removed obsolete: {obsolete_per_share_path}")
-
-        dividend_available_path = (
-            out_dir / "fundamental_cash_dividend_available.parquet"
-        )
-        dividend_available.to_parquet(dividend_available_path)
-        frame_stats["fundamental_cash_dividend_available"] = {
-            "rows": int(dividend_available.shape[0]),
-            "columns": int(dividend_available.shape[1]),
-            "non_null": int(dividend_available.notna().sum().sum()),
-        }
-        print(f"wrote: {dividend_available_path}")
-
-        if dividend_payment_rows is None:
-            raise RuntimeError("Dividend payment rows were not generated")
-        (
-            dividend_latest_fy_amount,
-            dividend_latest_fy_available,
-            dividend_latest_fy_diagnostics,
-        ) = _build_dividend_latest_fy_frames(
-            payment_rows=dividend_payment_rows,
-            annual_events=events,
-            covered_codes=dividend_covered_codes,
-            index=index,
-            columns=columns,
-        )
-        dividend_latest_fy_amount_path = (
-            out_dir
-            / "fundamental_cash_dividend_latest_fy_amount_proxy.parquet"
-        )
-        dividend_latest_fy_amount.to_parquet(
-            dividend_latest_fy_amount_path
-        )
-        frame_stats["fundamental_cash_dividend_latest_fy_amount_proxy"] = {
-            "rows": int(dividend_latest_fy_amount.shape[0]),
-            "columns": int(dividend_latest_fy_amount.shape[1]),
-            "non_null": int(
-                dividend_latest_fy_amount.notna().sum().sum()
-            ),
-        }
-        print(f"wrote: {dividend_latest_fy_amount_path}")
-
-        dividend_latest_fy_available_path = (
-            out_dir
-            / "fundamental_cash_dividend_latest_fy_available.parquet"
-        )
-        dividend_latest_fy_available.to_parquet(
-            dividend_latest_fy_available_path
-        )
-        frame_stats["fundamental_cash_dividend_latest_fy_available"] = {
-            "rows": int(dividend_latest_fy_available.shape[0]),
-            "columns": int(dividend_latest_fy_available.shape[1]),
-            "non_null": int(
-                dividend_latest_fy_available.notna().sum().sum()
-            ),
-        }
-        print(f"wrote: {dividend_latest_fy_available_path}")
-        if dividend_diagnostics is not None:
-            dividend_diagnostics["latest_fiscal_year"] = (
-                dividend_latest_fy_diagnostics
-            )
+        quarterly_table["used_in_cache"] = _cache_used_events(quarterly_events, "period_end")
+        event_tables["quarterly"] = quarterly_table
+    diagnostics["event_tables"] = _write_event_tables(out_dir, event_tables)
 
     _write_report(
         out_dir=out_dir,
@@ -2040,7 +2439,7 @@ def main() -> int:
         columns=columns,
         events=events,
         diagnostics=diagnostics,
-        frame_stats=frame_stats,
+        frame_stats=writer.stats,
         stock_issuance_diagnostics=stock_issuance_diagnostics,
         dividend_diagnostics=dividend_diagnostics,
     )

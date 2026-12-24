@@ -261,13 +261,13 @@ class FactorCacheBuildTest(unittest.TestCase):
 
 
 class FactorRegressionTest(unittest.TestCase):
-    """vectorbt_spec.factor_regression (scripts/run_vectorbt.compute_factor_regression_stats)."""
+    """vectorbt_spec.factor_regression (lib/performance_v2.compute_factor_regression_stats)."""
 
     def setUp(self):
-        from scripts import run_vectorbt
+        from lib import performance_v2
 
-        self.stats = run_vectorbt.compute_factor_regression_stats
-        self.ols = run_vectorbt.newey_west_ols
+        self.stats = performance_v2.compute_factor_regression_stats
+        self.ols = performance_v2.newey_west_ols
         self.folder = tempfile.TemporaryDirectory()
         rng = np.random.default_rng(7)
         self.days = pd.bdate_range("2019-01-01", "2023-12-29")

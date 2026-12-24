@@ -89,11 +89,13 @@ def to_change_only_target_frame(target: pd.DataFrame, *, scope: str = "portfolio
     return sparse
 
 
-def combine_strategy_sleeve_frames(frames: list[pd.DataFrame], capitals: list[float]) -> pd.DataFrame:
+def combine_strategy_sleeve_frames(frames: list[pd.DataFrame], capitals: list[float],
+                                   index: pd.Index | None = None) -> pd.DataFrame:
     """Combine final per-sleeve request frames into one account request frame.
 
     Inputs are execution-ready frames (NaN = hold, value = account-equity target)
-    on one common index. A market is requested at t when any sleeve holding that
+    on one common index. With index, frames hold only their own request rows of it
+    and every other row is a hold. A market is requested at t when any sleeve holding that
     column requests it; the request is sum(capital * latest sleeve target), with
     sleeves before their first request contributing zero. Other cells stay NaN.
     Disjoint markets therefore reproduce the scaled sleeve frames exactly. On a
@@ -102,12 +104,17 @@ def combine_strategy_sleeve_frames(frames: list[pd.DataFrame], capitals: list[fl
     """
     if not frames or len(frames) != len(capitals):
         raise ValueError("strategy sleeves require one capital per non-empty frame list")
-    index = frames[0].index
+    sparse = index is not None
+    if index is None:
+        index = frames[0].index
     if not index.is_unique or not index.is_monotonic_increasing:
         raise ValueError("strategy sleeve frames require unique chronological timestamps")
     columns: list = []
     for frame in frames:
-        if not frame.index.equals(index):
+        if sparse:
+            if not frame.index.is_unique or not frame.index.isin(index).all():
+                raise ValueError("strategy sleeve request rows must be unique rows of the account index")
+        elif not frame.index.equals(index):
             raise ValueError("strategy sleeve frames must share the same timestamps")
         if not frame.columns.is_unique:
             raise ValueError("strategy sleeve frames require unique markets")
@@ -118,14 +125,23 @@ def combine_strategy_sleeve_frames(frames: list[pd.DataFrame], capitals: list[fl
         capital = float(capital)
         if not np.isfinite(capital) or capital < 0:
             raise ValueError("strategy sleeve capital must be finite and non-negative")
-        sleeve = frame.astype(float)
-        cells = sleeve.to_numpy()
+        cells = frame.to_numpy(dtype=float)
         if np.isinf(cells).any():
             raise ValueError("strategy sleeve targets must be finite or NaN")
-        positions = [columns.index(column) for column in sleeve.columns]
-        requested[:, positions] |= ~np.isnan(cells)
-        values[:, positions] += capital * sleeve.ffill().fillna(0.0).to_numpy()
-    return pd.DataFrame(np.where(requested, values, np.nan), index=index, columns=pd.Index(columns))
+        rows = index.get_indexer(frame.index) if sparse else slice(None)
+        latest_row = np.zeros(len(index), dtype=np.int64)
+        # One market at a time: filled copies of whole sleeves would hold several full tables at once.
+        for source, column in enumerate(frame.columns):
+            position = columns.index(column)
+            targets = np.full(len(index), np.nan)
+            targets[rows] = cells[:, source]
+            own = ~np.isnan(targets)
+            requested[:, position] |= own
+            latest_row[:] = np.where(own, np.arange(len(index)), 0)
+            latest = targets[np.maximum.accumulate(latest_row)]
+            values[:, position] += capital * np.where(np.isnan(latest), 0.0, latest)
+    values[~requested] = np.nan
+    return pd.DataFrame(values, index=index, columns=pd.Index(columns))
 
 
 def _normalize_frequency(value: str) -> str:

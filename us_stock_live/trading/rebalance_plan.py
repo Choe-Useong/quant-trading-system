@@ -30,12 +30,7 @@ from us_stock_live.trading.state import (
     state_path_for_profile,
     write_json,
 )
-from live_common.rebalance_policy import (
-    CASH_TOPUP_REASON,
-    CASH_TOPUP_WAITING_BUY_REASON,
-    cash_topup_config,
-    evaluate_cash_topup,
-)
+from live_common.rebalance_policy import apply_phase, decide_rebalance
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -153,24 +148,6 @@ def _reduce_buy_orders_to_cash(rows: list[dict[str, Any]], cash_usd: float) -> t
     return True, raw_buy_notional
 
 
-def _apply_phase(rows: list[dict[str, Any]], phase: str) -> None:
-    if phase == "full":
-        return
-    for row in rows:
-        if phase == "sell" and row["raw_action"] != "sell":
-            row["action"] = "hold"
-            row["order_qty"] = 0
-            row["order_notional_usd"] = 0.0
-            row["phase_blocked"] = True
-        elif phase == "buy" and row["raw_action"] != "buy":
-            row["action"] = "hold"
-            row["order_qty"] = 0
-            row["order_notional_usd"] = 0.0
-            row["phase_blocked"] = True
-        else:
-            row["phase_blocked"] = False
-
-
 def _profile_kis(profile: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     kis = profile.get("kis") or {}
     return kis, kis.get("symbols") or {}
@@ -185,6 +162,12 @@ def _last_price(payload: dict[str, Any]) -> float:
     if not isinstance(output, dict):
         return 0.0
     return _to_float(output.get("last") or output.get("last_price") or output.get("ovrs_nmix_prpr"))
+
+
+def _previous_close(payload: dict[str, Any]) -> float:
+    """0.0 when the broker does not send it; only the order guard compares with it."""
+    output = payload.get("output") or {}
+    return _to_float(output.get("base")) if isinstance(output, dict) else 0.0
 
 
 def _holding_qty(item: dict[str, Any]) -> float:
@@ -268,12 +251,15 @@ def build_rebalance_plan(
     client.issue_access_token()
 
     prices: dict[str, float] = {}
+    previous_closes: dict[str, float] = {}
     for index, symbol in enumerate(all_symbols):
         if index:
             time.sleep(max(sleep_seconds, 0.0))
         setting = _symbol_setting(symbol_settings, symbol)
         exchange = str(setting.get("price_exchange") or default_price_exchange)
-        prices[symbol] = _last_price(client.overseas_price(symbol, exchange_code=exchange))
+        price_payload = client.overseas_price(symbol, exchange_code=exchange)
+        prices[symbol] = _last_price(price_payload)
+        previous_closes[symbol] = _previous_close(price_payload)
 
     balance_exchanges = sorted(
         {
@@ -314,42 +300,18 @@ def build_rebalance_plan(
     state = load_state(state_path)
     last_executed_change_timestamp = state.get("last_executed_change_timestamp")
     current_change_timestamp = target_payload.get("last_change_timestamp")
-    rebalance_allowed = True
-    rebalance_reason = "always"
-    if trade_mode == "signal-change-only":
-        if not current_change_timestamp:
-            rebalance_allowed = False
-            rebalance_reason = "no_signal_change_event"
-        elif last_executed_change_timestamp == current_change_timestamp:
-            rebalance_allowed = False
-            rebalance_reason = "change_event_already_executed"
-        elif not last_executed_change_timestamp:
-            if bootstrap_policy == "always":
-                rebalance_reason = "bootstrap_state_missing"
-            elif bootstrap_policy == "empty-account" and not strategy_holdings_present:
-                rebalance_reason = "bootstrap_empty_account"
-            else:
-                rebalance_allowed = False
-                rebalance_reason = "state_missing_bootstrap_blocked"
-        else:
-            rebalance_reason = "new_unexecuted_change_event"
-
-    cash_topup_enabled, cash_topup_min_cash_pct = cash_topup_config(profile)
-    cash_topup = evaluate_cash_topup(
+    decision = decide_rebalance(
+        profile=profile,
         phase=phase,
-        rebalance_reason=rebalance_reason,
+        trade_mode=trade_mode,
+        bootstrap_policy=bootstrap_policy,
+        change_timestamp=current_change_timestamp,
+        last_executed_change_timestamp=last_executed_change_timestamp,
+        strategy_holdings_present=strategy_holdings_present,
         cash=float(cash_usd),
         equity=float(equity_usd),
-        enabled=cash_topup_enabled,
-        min_cash_pct=cash_topup_min_cash_pct,
         target_weight_total=sum(target_weight_by_symbol.values()),
     )
-    topup_plan_allowed = bool(cash_topup["needed"])
-    topup_buy_allowed = bool(cash_topup["buy_allowed"])
-    effective_rebalance_allowed = rebalance_allowed or topup_plan_allowed
-    effective_rebalance_reason = rebalance_reason
-    if topup_plan_allowed:
-        effective_rebalance_reason = CASH_TOPUP_REASON if topup_buy_allowed else CASH_TOPUP_WAITING_BUY_REASON
 
     rows = []
     for symbol in sorted(set(holdings) | set(target_weight_by_symbol)):
@@ -360,11 +322,11 @@ def build_rebalance_plan(
         target_value = equity_usd * target_weight
         delta_value = target_value - current_value
         abs_delta = abs(delta_value)
-        if not effective_rebalance_allowed:
+        if not decision.allowed:
             action = "hold"
             order_qty = 0
-        elif topup_plan_allowed:
-            if topup_buy_allowed and abs_delta >= min_order_usd and price > 0 and delta_value > 0:
+        elif decision.topup:
+            if decision.topup_buy_allowed and abs_delta >= min_order_usd and price > 0 and delta_value > 0:
                 action = "buy"
                 order_qty = _to_int_floor(delta_value / price)
             else:
@@ -386,6 +348,7 @@ def build_rebalance_plan(
             {
                 "symbol": symbol,
                 "price_usd": price,
+                "previous_close_usd": previous_closes.get(symbol, 0.0),
                 "current_qty": current_qty,
                 "current_value_usd": current_value,
                 "target_weight": target_weight,
@@ -399,12 +362,12 @@ def build_rebalance_plan(
                 "raw_order_notional_usd": order_qty * price,
                 "cash_limited": False,
                 "phase_blocked": False,
-                "rebalance_allowed": effective_rebalance_allowed,
-                "rebalance_reason": effective_rebalance_reason,
+                "rebalance_allowed": decision.allowed,
+                "rebalance_reason": decision.reason,
             }
         )
 
-    _apply_phase(rows, phase)
+    apply_phase(rows, phase, currency="usd")
     if phase in {"full", "buy"}:
         buy_cash_capacity_usd = _buy_cash_capacity(rows, float(cash_usd), buy_limit_buffer_pct)
         cash_limited, raw_buy_notional_usd = _reduce_buy_orders_to_cash(rows, buy_cash_capacity_usd)
@@ -441,16 +404,9 @@ def build_rebalance_plan(
         "last_change_timestamp": current_change_timestamp,
         "target_is_signal_change": target_payload.get("target_is_signal_change"),
         "last_executed_change_timestamp": last_executed_change_timestamp,
-        "strategy_holdings_present": strategy_holdings_present,
-        "cash_topup_enabled": cash_topup_enabled,
-        "cash_topup_min_cash_pct": cash_topup_min_cash_pct,
-        "cash_topup_cash_pct": cash_topup["cash_pct"],
-        "cash_topup_target_cash_pct": cash_topup["target_cash_pct"],
-        "cash_topup_excess_cash_pct": cash_topup["excess_cash_pct"],
-        "cash_topup_needed": cash_topup["needed"],
-        "cash_topup_buy_allowed": cash_topup["buy_allowed"],
-        "rebalance_allowed": effective_rebalance_allowed,
-        "rebalance_reason": effective_rebalance_reason,
+        **decision.report_fields,
+        "rebalance_allowed": decision.allowed,
+        "rebalance_reason": decision.reason,
         "orders_enabled": False,
         "rows": rows,
     }

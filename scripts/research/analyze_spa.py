@@ -21,12 +21,13 @@ from scripts.walkforward.run_cross_section_grid_walkforward_v2 import (
     _available_timestamps,
     _run_v2_backtest_window,
 )
-from scripts.run_vectorbt import (
+from lib.performance_v2 import (
     compute_return_series,
     resolve_periods_per_year,
     infer_timeframe,
     load_price_frame,
 )
+from lib.storage import limit_research_memory
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -227,4 +228,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    limit_research_memory()
     raise SystemExit(main())

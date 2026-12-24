@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from lib.storage import replace_file
+
 
 # Execution-report order statuses whose outcome at the broker is unknown (LIVE-002): "uncertain"
 # when the reply was lost, "sending" left on disk when the run stopped before recording a reply.
@@ -36,7 +38,7 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
             handle.write(serialized)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, path)
+        replace_file(temp_path, path)  # retries short Windows access denials (LIVE-011)
     except Exception:
         if temp_path is not None:
             try:

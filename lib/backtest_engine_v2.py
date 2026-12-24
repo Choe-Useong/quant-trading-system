@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from lib.holdout_guard import refuse_holdout_rows
 from lib.vectorbt_adapter import VectorBTSpec, run_portfolio_from_target_weights
 
 
@@ -526,7 +527,7 @@ def validate_observed_cache_v2(source_cache_dir: Path, index, markets, *, engine
 def resolve_benchmark_curve_v2(*, source_cache_dir: Path, benchmark_source_cache_dir: Path | None = None,
                                benchmark_price_column: str | None = None, **kwargs):
     """Validate the benchmark's actual cache/markets/price field before comparison."""
-    from scripts.run_vectorbt import resolve_benchmark_curve
+    from lib.performance_v2 import resolve_benchmark_curve
 
     mode = kwargs["benchmark_mode"]
     prices = kwargs["price_frame"]
@@ -693,6 +694,7 @@ def run_backtest_v2(
     prepared_cache: dict[str, Any] | None = None,
     feature_frames: dict[str, pd.DataFrame] | None = None,
 ):
+    refuse_holdout_rows(price_frame.index, target_weight_frame.columns)
     engine = str(payload.get("engine", "vectorbt")).lower()
     availability = payload.get("execution_availability")
     if availability is not None and engine != "vectorbt":

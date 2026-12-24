@@ -14,6 +14,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from live_common.snapshot_io import to_float
 from kr_stock_live.kis.client import KRKISClient, load_kr_kis_config
 from kr_stock_live.active_profile import resolve_profile_reference
 from kr_stock_live.strategy.target_weights import DEFAULT_PROFILE_JSON
@@ -26,12 +27,7 @@ from kr_stock_live.trading.state import (
     write_json,
 )
 from live_common.kis_base import redacted_account
-from live_common.rebalance_policy import (
-    CASH_TOPUP_REASON,
-    CASH_TOPUP_WAITING_BUY_REASON,
-    cash_topup_config,
-    evaluate_cash_topup,
-)
+from live_common.rebalance_policy import apply_phase, decide_rebalance
 from live_common.target_weights import (
     _resolve_path,
     _strategy_feature_tail_rows,
@@ -85,14 +81,6 @@ def _read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _to_float(value: Any) -> float:
-    try:
-        text = str(value).replace(",", "").strip()
-        return float(text) if text else 0.0
-    except (TypeError, ValueError):
-        return 0.0
-
-
 def _to_int_floor(value: float) -> int:
     if value <= 0 or not math.isfinite(value):
         return 0
@@ -124,8 +112,8 @@ def _collect_holdings(payload: dict[str, Any]) -> tuple[dict[str, float], dict[s
         if not isinstance(item, dict):
             continue
         symbol = str(item.get("pdno") or "").strip()
-        qty = _to_float(item.get("hldg_qty"))
-        value = _to_float(item.get("evlu_amt"))
+        qty = to_float(item.get("hldg_qty"))
+        value = to_float(item.get("evlu_amt"))
         if symbol and qty > 0:
             holdings[symbol] = qty
             values[symbol] = value
@@ -136,10 +124,10 @@ def _account_summary(payload: dict[str, Any]) -> dict[str, float]:
     output2 = payload.get("output2") or []
     row = output2[0] if isinstance(output2, list) and output2 else {}
     return {
-        "deposit_cash_krw": _to_float(row.get("dnca_tot_amt")),
-        "previous_received_cash_krw": _to_float(row.get("prvs_rcdl_excc_amt")),
-        "total_eval_krw": _to_float(row.get("tot_evlu_amt")),
-        "net_asset_krw": _to_float(row.get("nass_amt")),
+        "deposit_cash_krw": to_float(row.get("dnca_tot_amt")),
+        "previous_received_cash_krw": to_float(row.get("prvs_rcdl_excc_amt")),
+        "total_eval_krw": to_float(row.get("tot_evlu_amt")),
+        "net_asset_krw": to_float(row.get("nass_amt")),
     }
 
 
@@ -147,14 +135,20 @@ def _last_price(payload: dict[str, Any]) -> float:
     output = payload.get("output") or {}
     if not isinstance(output, dict):
         return 0.0
-    return _to_float(output.get("stck_prpr"))
+    return to_float(output.get("stck_prpr"))
+
+
+def _previous_close(payload: dict[str, Any]) -> float:
+    """0.0 when the broker does not send it; only the order guard compares with it."""
+    output = payload.get("output") or {}
+    return to_float(output.get("stck_sdpr")) if isinstance(output, dict) else 0.0
 
 
 def _price_tick_unit(payload: dict[str, Any]) -> int:
     output = payload.get("output") or {}
     if not isinstance(output, dict):
         return 1
-    return max(_to_int_floor(_to_float(output.get("aspr_unit"))), 1)
+    return max(_to_int_floor(to_float(output.get("aspr_unit"))), 1)
 
 
 def _round_price_to_tick(price: float, tick_unit: int, *, direction: str) -> int:
@@ -202,9 +196,9 @@ def _orderable_cash_summary(
         if not isinstance(output, dict):
             continue
         item = {
-            "orderable_cash_krw": _to_float(output.get("nrcvb_buy_amt")),
-            "raw_orderable_cash_krw": _to_float(output.get("ord_psbl_cash")),
-            "orderable_qty": _to_float(output.get("nrcvb_buy_qty")),
+            "orderable_cash_krw": to_float(output.get("nrcvb_buy_amt")),
+            "raw_orderable_cash_krw": to_float(output.get("ord_psbl_cash")),
+            "orderable_qty": to_float(output.get("nrcvb_buy_qty")),
         }
         by_symbol[symbol] = item
         if not first_symbol:
@@ -248,24 +242,6 @@ def _reduce_buy_orders_to_cash(rows: list[dict[str, Any]], cash_krw: float) -> t
         if int(row["order_qty"]) != int(row["raw_order_qty"]):
             row["cash_limited"] = True
     return True, raw_buy_notional
-
-
-def _apply_phase(rows: list[dict[str, Any]], phase: str) -> None:
-    if phase == "full":
-        return
-    for row in rows:
-        if phase == "sell" and row["raw_action"] != "sell":
-            row["action"] = "hold"
-            row["order_qty"] = 0
-            row["order_notional_krw"] = 0.0
-            row["phase_blocked"] = True
-        elif phase == "buy" and row["raw_action"] != "buy":
-            row["action"] = "hold"
-            row["order_qty"] = 0
-            row["order_notional_krw"] = 0.0
-            row["phase_blocked"] = True
-        else:
-            row["phase_blocked"] = False
 
 
 def _allocate_target_quantities(rows: list[dict[str, Any]], *, equity_krw: float) -> None:
@@ -349,12 +325,14 @@ def build_rebalance_plan(
     all_symbols = sorted(set(holdings) | set(target_symbols))
 
     prices: dict[str, float] = {}
+    previous_closes: dict[str, float] = {}
     tick_units: dict[str, int] = {}
     for index, symbol in enumerate(all_symbols):
         if index:
             time.sleep(max(sleep_seconds, 0.0))
         price_payload = client.domestic_price(symbol)
         prices[symbol] = _last_price(price_payload)
+        previous_closes[symbol] = _previous_close(price_payload)
         tick_units[symbol] = _price_tick_unit(price_payload)
 
     holding_value_krw = sum(
@@ -396,42 +374,18 @@ def build_rebalance_plan(
     last_executed_change_timestamp = state.get("last_executed_change_timestamp")
     current_change_timestamp = target_payload.get("last_change_timestamp")
     strategy_holdings_present = any(holdings.get(symbol, 0.0) > 0 for symbol in target_symbols)
-    rebalance_allowed = True
-    rebalance_reason = "always"
-    if trade_mode == "signal-change-only":
-        if not current_change_timestamp:
-            rebalance_allowed = False
-            rebalance_reason = "no_signal_change_event"
-        elif last_executed_change_timestamp == current_change_timestamp:
-            rebalance_allowed = False
-            rebalance_reason = "change_event_already_executed"
-        elif not last_executed_change_timestamp:
-            if bootstrap_policy == "always":
-                rebalance_reason = "bootstrap_state_missing"
-            elif bootstrap_policy == "empty-account" and not strategy_holdings_present:
-                rebalance_reason = "bootstrap_empty_account"
-            else:
-                rebalance_allowed = False
-                rebalance_reason = "state_missing_bootstrap_blocked"
-        else:
-            rebalance_reason = "new_unexecuted_change_event"
-
-    cash_topup_enabled, cash_topup_min_cash_pct = cash_topup_config(profile)
-    cash_topup = evaluate_cash_topup(
+    decision = decide_rebalance(
+        profile=profile,
         phase=phase,
-        rebalance_reason=rebalance_reason,
+        trade_mode=trade_mode,
+        bootstrap_policy=bootstrap_policy,
+        change_timestamp=current_change_timestamp,
+        last_executed_change_timestamp=last_executed_change_timestamp,
+        strategy_holdings_present=strategy_holdings_present,
         cash=float(cash_krw),
         equity=float(equity_krw),
-        enabled=cash_topup_enabled,
-        min_cash_pct=cash_topup_min_cash_pct,
         target_weight_total=sum(target_weight_by_symbol.values()),
     )
-    topup_plan_allowed = bool(cash_topup["needed"])
-    topup_buy_allowed = bool(cash_topup["buy_allowed"])
-    effective_rebalance_allowed = rebalance_allowed or topup_plan_allowed
-    effective_rebalance_reason = rebalance_reason
-    if topup_plan_allowed:
-        effective_rebalance_reason = CASH_TOPUP_REASON if topup_buy_allowed else CASH_TOPUP_WAITING_BUY_REASON
 
     rows = []
     for symbol in all_symbols:
@@ -443,6 +397,7 @@ def build_rebalance_plan(
             {
                 "symbol": symbol,
                 "price_krw": price,
+                "previous_close_krw": previous_closes.get(symbol, 0.0),
                 "price_tick_unit": tick_units.get(symbol, 1),
                 "current_qty": current_qty,
                 "current_value_krw": current_value,
@@ -462,8 +417,8 @@ def build_rebalance_plan(
                 "cash_limited": False,
                 "orderable_limited": False,
                 "phase_blocked": False,
-                "rebalance_allowed": effective_rebalance_allowed,
-                "rebalance_reason": effective_rebalance_reason,
+                "rebalance_allowed": decision.allowed,
+                "rebalance_reason": decision.reason,
             }
         )
 
@@ -475,11 +430,11 @@ def build_rebalance_plan(
         target_value = target_qty * price
         delta_qty = target_qty - current_qty
         delta_value = target_value - float(row["current_value_krw"])
-        if not effective_rebalance_allowed:
+        if not decision.allowed:
             action = "hold"
             order_qty = 0
-        elif topup_plan_allowed:
-            if topup_buy_allowed and abs(delta_value) >= min_order_krw and price > 0 and delta_qty > 0:
+        elif decision.topup:
+            if decision.topup_buy_allowed and abs(delta_value) >= min_order_krw and price > 0 and delta_qty > 0:
                 action = "buy"
                 order_qty = _to_int_floor(delta_qty)
             else:
@@ -521,7 +476,7 @@ def build_rebalance_plan(
         row["orderable_price_krw"] = orderable_prices.get(symbol, price)
         row["orderable_limited"] = orderable_limited
 
-    _apply_phase(rows, phase)
+    apply_phase(rows, phase, currency="krw")
     if phase in {"full", "buy"}:
         buy_cash_buffer_krw = cash_krw * buy_cash_buffer_pct / 100.0
         buy_cash_limit_krw = max(cash_krw - buy_cash_buffer_krw, 0.0)
@@ -565,16 +520,9 @@ def build_rebalance_plan(
         "state_json": str(state_path.relative_to(ROOT_DIR) if state_path.is_relative_to(ROOT_DIR) else state_path),
         "target_is_signal_change": target_payload.get("target_is_signal_change"),
         "last_executed_change_timestamp": last_executed_change_timestamp,
-        "strategy_holdings_present": strategy_holdings_present,
-        "cash_topup_enabled": cash_topup_enabled,
-        "cash_topup_min_cash_pct": cash_topup_min_cash_pct,
-        "cash_topup_cash_pct": cash_topup["cash_pct"],
-        "cash_topup_target_cash_pct": cash_topup["target_cash_pct"],
-        "cash_topup_excess_cash_pct": cash_topup["excess_cash_pct"],
-        "cash_topup_needed": cash_topup["needed"],
-        "cash_topup_buy_allowed": cash_topup["buy_allowed"],
-        "rebalance_allowed": effective_rebalance_allowed,
-        "rebalance_reason": effective_rebalance_reason,
+        **decision.report_fields,
+        "rebalance_allowed": decision.allowed,
+        "rebalance_reason": decision.reason,
         "orders_enabled": False,
         "rows": rows,
     }

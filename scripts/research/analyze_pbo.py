@@ -17,30 +17,22 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from lib.feature_graph_v2 import referenced_markets_for_feature_specs, required_source_columns_for_feature_specs
-from lib.features_v2 import SUPPORTED_SOURCE_COLUMNS, build_feature_frames_from_cache
-from lib.backtest_engine_v2 import funding_usage_starts_v2
-from lib.market_scores_v2 import build_market_score_frame, required_markets_for_market_score_spec
-from lib.spec_io import (
-    load_feature_specs_from_payload,
-    load_market_score_spec,
-    load_market_score_spec_from_payload,
-    load_universe_spec_from_payload,
-    load_weight_spec_from_payload,
-)
-from scripts.run_cross_section_grid_v2 import (
+from lib.candidate_targets_v2 import (
     CandidateFeatureBuilder,
-    LazyCandidateFeatures,
-    materialize_candidate_features,
-    release_candidate_features,
+    WarningFrameCache,
+    load_static_market_score_spec,
+    render_candidate,
     _grid_combinations,
     _passes_constraints,
     _canonical_payload_key,
-    _prepare_grid_preselection,
-    _preselected_universe_payload,
-    _read_warning_frame,
     _render_value,
     _render_backtest_payload,
+)
+from scripts.run_cross_section_grid_v2 import (
+    LazyCandidateFeatures,
+    materialize_candidate_features,
+    release_candidate_features,
+    _prepare_grid_preselection,
     _resolve_source_cache_dir,
 )
 from scripts.walkforward.run_cross_section_grid_walkforward_v2 import (
@@ -48,7 +40,8 @@ from scripts.walkforward.run_cross_section_grid_walkforward_v2 import (
     _run_v2_backtest_window,
     _trim_validation_timestamps,
 )
-from scripts.run_vectorbt import compute_return_series, load_price_frame
+from lib.performance_v2 import compute_return_series, load_price_frame
+from lib.storage import limit_research_memory
 
 
 SCORE_METRICS = ("air", "sharpe", "cvar_sharpe", "martin", "calmar", "log_return", "simple_return")
@@ -85,31 +78,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--random-seed", type=int, default=42, help="Random seed for split subsampling")
     parser.add_argument("--out-dir", help="Directory for outputs")
     return parser
-
-
-def _resolve_required_feature_markets(
-    feature_specs,
-    universe_payload: dict[str, Any],
-    market_score_spec=None,
-) -> list[str] | None:
-    universe_spec = load_universe_spec_from_payload(universe_payload)
-    explicit_markets: set[str] = set()
-    if universe_spec.allowed_markets:
-        explicit_markets.update(str(market).upper() for market in universe_spec.allowed_markets)
-    referenced_markets: set[str] = set()
-    if market_score_spec is not None:
-        referenced_markets.update(required_markets_for_market_score_spec(market_score_spec))
-    referenced_markets.update(referenced_markets_for_feature_specs(feature_specs))
-    if explicit_markets:
-        return sorted(explicit_markets | referenced_markets)
-    return None
-
-
-def _resolve_output_feature_markets(universe_payload: dict[str, Any]) -> list[str] | None:
-    universe_spec = load_universe_spec_from_payload(universe_payload)
-    if not universe_spec.allowed_markets:
-        return None
-    return sorted(str(market).upper() for market in universe_spec.allowed_markets)
 
 
 def _score_returns(returns: np.ndarray, metric: str, periods_per_year: np.ndarray) -> np.ndarray:
@@ -286,10 +254,7 @@ def _build_candidate_frames(
         raise SystemExit("config must define candle_dir or daily_dir")
     candle_dir = Path(str(candle_dir_value))
     source_cache_dir = _resolve_source_cache_dir(config, candle_dir, Path(config.get("out_dir", candle_dir.parent)))
-    market_score_spec_path = config.get("market_scores_spec_json")
-    static_market_score_spec = (
-        load_market_score_spec(Path(str(market_score_spec_path))) if market_score_spec_path else None
-    )
+    static_market_score_spec = load_static_market_score_spec(config)
 
     run_name_template = config["run_name_template"]
     combinations = [
@@ -312,9 +277,8 @@ def _build_candidate_frames(
         source_cache_dir,
         static_market_score_spec=static_market_score_spec,
         preselection_plans=preselection_plans,
-        project_shared=True,
     )
-    warning_frame_cache: dict[tuple[tuple[str, ...], int | None], pd.DataFrame] = {}
+    warning_frames = WarningFrameCache(source_cache_dir, config.get("max_markets"))
     lazy_feature_sets: dict[tuple, LazyCandidateFeatures] = {}
     candidate_payloads: dict[str, CandidateFramesPayload] = {}
 
@@ -329,90 +293,33 @@ def _build_candidate_frames(
         else str(first_vectorbt_payload.get("benchmark_market", "KRW-BTC")).upper()
     )
 
-    max_markets = config.get("max_markets")
-    tail_hours = config.get("tail_hours")
-
     for combo in combinations:
-        context = dict(combo)
-        run_name = run_name_template.format(**context)
-        context["run_name"] = run_name
-        universe_payload = _render_value(config["universe_spec_template"], context)
-        preselection = None if preselection_plans is None else preselection_plans[_canonical_payload_key(combo)]
-        universe_payload = _preselected_universe_payload(universe_payload, preselection)
-        weight_payload = _render_value(config["weight_spec_template"], context)
-        vectorbt_payload = _render_backtest_payload(config, context)
-        market_score_payload = (
-            _render_value(config["market_scores_spec_template"], context)
-            if config.get("market_scores_spec_template") is not None
-            else None
-        )
-        market_score_spec = (
-            load_market_score_spec_from_payload(market_score_payload)
-            if market_score_payload is not None
-            else static_market_score_spec
-        )
-        weight_market_score_payload = (
-            _render_value(config["weight_market_scores_spec_template"], context)
-            if config.get("weight_market_scores_spec_template") is not None else None)
-        weight_market_score_spec = (load_market_score_spec_from_payload(weight_market_score_payload)
-                                   if weight_market_score_payload is not None else None)
-        feature_payload = feature_builder.candidate_feature_payload(context)
-        required_feature_markets = feature_builder.candidate_required_markets(
-            universe_payload, feature_payload, market_score_spec)
-        data_usage_starts = funding_usage_starts_v2(source_cache_dir, vectorbt_payload)
-        output_feature_markets = _resolve_output_feature_markets(universe_payload)
+        candidate = render_candidate(
+            config, combo, source_cache_dir, static_market_score_spec=static_market_score_spec,
+            preselection=None if preselection_plans is None else preselection_plans[_canonical_payload_key(combo)])
+        feature_payload = feature_builder.candidate_feature_payload(candidate.context)
+        required_feature_markets = feature_builder.candidate_required_markets(candidate, feature_payload)
         # Candidates with identical feature inputs (e.g. weight-only grids)
         # share one lazily built feature set.
-        feature_key = (
-            tuple(sorted(data_usage_starts.items())),
-            _canonical_payload_key(feature_payload),
-            tuple(required_feature_markets) if required_feature_markets is not None else (),
-            tuple(output_feature_markets) if output_feature_markets is not None else (),
-            _canonical_payload_key(market_score_payload) if market_score_payload is not None
-            else (str(Path(str(market_score_spec_path)).resolve()) if market_score_spec_path else ""),
-            _canonical_payload_key(weight_market_score_payload) if weight_market_score_payload is not None else "",
-        )
+        feature_key = feature_builder.feature_key(candidate, feature_payload, required_feature_markets)
         feature_frames = lazy_feature_sets.get(feature_key)
         if feature_frames is None:
             feature_frames = LazyCandidateFeatures(
-                lambda universe_payload=universe_payload, feature_payload=feature_payload,
-                market_score_payload=market_score_payload, market_score_spec=market_score_spec,
-                weight_market_score_spec=weight_market_score_spec, data_usage_starts=data_usage_starts:
-                feature_builder.candidate(
-                    universe_payload=universe_payload,
-                    feature_payload=feature_payload,
-                    market_score_payload=market_score_payload,
-                    market_score_spec=market_score_spec,
-                    weight_market_score_spec=weight_market_score_spec,
-                    data_usage_starts=data_usage_starts,
-                )[0]
+                lambda candidate=candidate, feature_payload=feature_payload:
+                feature_builder.candidate(candidate, feature_payload)[0]
             )
             lazy_feature_sets[feature_key] = feature_frames
         feature_frames.add_user()
 
-        warning_cache_key = (
-            tuple(required_feature_markets) if required_feature_markets is not None else (),
-            None if required_feature_markets is not None else max_markets,
-            bool(load_universe_spec_from_payload(universe_payload).exclude_warnings),
-        )
-        warning_frame = warning_frame_cache.get(warning_cache_key)
-        if warning_frame is None:
-            warning_frame = _read_warning_frame(
-                source_cache_dir,
-                market_columns=required_feature_markets,
-                max_markets=None if required_feature_markets is not None else max_markets,
-                require_warning=warning_cache_key[2],
-            )
-            warning_frame_cache[warning_cache_key] = warning_frame
-
-        candidate_payloads[run_name] = (
-            universe_payload,
-            weight_payload,
-            vectorbt_payload,
+        _, warning_frame = warning_frames.get(candidate.universe, required_feature_markets)
+        candidate_payloads[candidate.run_name] = (
+            candidate.universe,
+            candidate.weight,
+            candidate.backtest,
             required_feature_markets,
             feature_frames,
             warning_frame,
-        ) + ((preselection,) if preselection is not None else ())
+        ) + ((candidate.preselection,) if candidate.preselection is not None else ())
 
     return candle_dir, source_cache_dir, primary_market, combinations, candidate_payloads
 
@@ -734,4 +641,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    limit_research_memory()
     raise SystemExit(main())

@@ -3,7 +3,7 @@
 
 Config driven and not tied to one market: the universe, the size measure, the sort characteristics
 and the factors are v2 feature specs and config entries. configs/research/factors_kr_stock_v2.json is
-the KOSPI four-factor set (MKT, SMB, HML, UMD). Format: notes/config_reference_v2.md "팩터 수익률".
+the KOSPI four-factor set (MKT, SMB, HML, UMD). Format: notes/config_reference_research_v2.md "팩터 수익률".
 
 Timing: portfolios are formed on the last trading day of each month (formation date r). Universe,
 size, characteristics and weights are read signal_lag_bars rows before r. Portfolio returns
@@ -50,7 +50,7 @@ TIMING_RULE = (
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build daily factor returns from a v2 wide source cache.")
-    parser.add_argument("--config-json", required=True, help="Factor config JSON (see notes/config_reference_v2.md)")
+    parser.add_argument("--config-json", required=True, help="Factor config JSON (see notes/config_reference_research_v2.md)")
     parser.add_argument("--out-dir", default="", help="Override the config out_dir")
     return parser.parse_args()
 
@@ -263,7 +263,7 @@ def engine_returns(
     as in the strategy backtests (execution_availability)."""
     from lib.backtest_engine_v2 import run_backtest_v2
     from lib.vectorbt_adapter import VectorBTSpec
-    from scripts.run_cross_section_grid_v2 import timeframe_to_pandas_freq
+    from lib.performance_v2 import timeframe_to_pandas_freq
 
     payload: dict[str, object] = {"engine": "vectorbt"}
     if config.get("execution_volume_column"):
@@ -401,7 +401,7 @@ def main() -> int:
     if ((prices <= 0) & prices.notna()).any().any():
         raise ValueError(f"{config['return_column']} has non-positive prices")
     frames = build_feature_frames_from_cache(cache_dir, load_feature_specs_from_payload(config["feature_spec"]))
-    from scripts.run_vectorbt import resolve_risk_free_returns
+    from lib.performance_v2 import resolve_risk_free_returns
 
     risk_free, risk_free_stats = resolve_risk_free_returns(config.get("risk_free_rate"), prices.index, periods_per_year)
     factors, portfolios, formation, members = build_factor_returns(

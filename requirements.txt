@@ -14,3 +14,4 @@ requests
 yfinance
 pykrx
 finance-datareader
+lxml

@@ -13,7 +13,7 @@ import pandas as pd
 
 from lib.specs import UniverseSpec
 from lib.universe_v2 import build_universe_mask_v2
-from scripts.run_vectorbt import (
+from lib.performance_v2 import (
     benchmark_summary,
     compute_drawdown_recovery_stats,
     compute_sortino_ratio,
@@ -206,17 +206,15 @@ class LongShortEqualV2Test(unittest.TestCase):
 
     def test_side_scale_names_and_shared_retention(self):
         from lib.spec_io import load_weight_spec_from_payload
-        from scripts.run_cross_section_grid_v2 import _retain_shared_feature_frames
+        from lib.candidate_targets_v2 import _needed_feature_names
         base = dict(weighting="long_short_equal", position_score_feature="side", rebalance_frequency="weekly")
         baseline = load_weight_spec_from_payload(base)
         scaled = load_weight_spec_from_payload({**base, "long_exposure_feature": "long_scale"})
         lagged = load_weight_spec_from_payload({**base, "long_exposure_feature": "long_scale", "long_exposure_lag": 1})
         self.assertEqual(len({baseline.resolved_name(), scaled.resolved_name(), lagged.resolved_name()}), 3)
-        index = pd.date_range("2024-01-01", periods=2, freq="h")
-        frames = {k: pd.DataFrame(1., index=index, columns=["A"]) for k in ("side", "long_scale", "dead")}
         config = dict(run_name_template="case_{scale}", universe_spec_template=dict(feature_column="side", mode="all"),
                       weight_spec_template={**base, "long_exposure_feature": "{scale}"})
-        kept = _retain_shared_feature_frames(frames, config, [dict(scale="long_scale")], None)
+        kept = _needed_feature_names(config, [dict(scale="long_scale")], None, candidate_inputs=True)
         self.assertIn("long_scale", kept)
         self.assertNotIn("dead", kept)
 
@@ -334,7 +332,7 @@ class LongShortEqualV2Test(unittest.TestCase):
     def test_leg_weights_feed_target_average_and_grid_retention(self):
         from lib.spec_io import load_weight_spec_from_payload
         from lib.weights_v2 import build_weight_frame_v2
-        from scripts.run_cross_section_grid_v2 import _retain_shared_feature_frames
+        from lib.candidate_targets_v2 import _needed_feature_names
         index = pd.date_range("2024-01-01", periods=72, freq="h")
         scores = pd.DataFrame({"A": 1., "B": 1., "C": -1.}, index=index)
         weights = pd.DataFrame({"A": 1., "B": 1., "C": 1.}, index=index)
@@ -347,11 +345,10 @@ class LongShortEqualV2Test(unittest.TestCase):
         np.testing.assert_allclose(actual.iloc[24], [.3125, .1875, -.5])
         np.testing.assert_allclose(actual.iloc[48], [.375, .125, -.5])
         self.assertTrue(actual.iloc[1:24].isna().all().all())
-        frames = {k: pd.DataFrame(1., index=index[:2], columns=["A"]) for k in ("side", "risk_w", "dead")}
         config = dict(run_name_template="case_{w}", universe_spec_template=dict(feature_column="side", mode="all"),
                       weight_spec_template=dict(weighting="long_short_equal", position_score_feature="side",
                                                 rebalance_frequency="weekly", short_weight_feature="{w}"))
-        kept = _retain_shared_feature_frames(frames, config, [dict(w="risk_w")], None)
+        kept = _needed_feature_names(config, [dict(w="risk_w")], None, candidate_inputs=True)
         self.assertIn("risk_w", kept)
         self.assertNotIn("dead", kept)
 
