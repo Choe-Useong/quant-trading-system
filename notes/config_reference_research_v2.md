@@ -829,6 +829,23 @@ py scripts/build_factor_returns_v2.py --config-json configs/research/factors_kr_
   금융업은 재무 원천에도 2016년부터 일관된 자본총계가 없다.
   자본총계는 연결 기준이면 비지배지분을 포함한다. 숏 다리는 실제로 운용할 수 없는 이론값이고 비용을 넣지 않는다.
 
+## 국내 지수 재현과 규칙 지수
+
+`scripts/research/analyze_kr_index_replication.py`는 시가총액 가중 지수를 다시 계산해 공식 지수와 비교한다. `--top-n`을 주면 같은 자료로 규칙 지수도 만든다. 주지 않으면 재현 결과만 낸다.
+
+| 옵션 | 의미 (기본값) |
+|---|---|
+| `--top-n` | `0`(끔). 시가총액 상위 N개를 3·6·9·12월 마지막 거래일 종가에 담는다. 조정일 사이에는 수량을 유지한다 |
+| `--stock-cap` | 없음. 조정일에 한 종목이 가질 수 있는 최대 비중. 넘는 몫은 나머지에 시가총액 비율로 나눈다 |
+| `--breach-cap` | 없음. 분기 중 비상선. 종가 비중이 이 값을 넘으면 `--stock-cap`까지 줄인다(DAX는 15%/20%). `--stock-cap`보다 커야 한다 |
+| `--breach-lag` | `3`. 비상선을 넘은 날부터 적용일까지의 거래일 수. 줄이는 비율은 넘은 날 종가로 정한다. 적용일까지 다시 넘는 것은 세지 않는다(DAX 규칙). 그 사이 분기 조정이 오면 분기 조정이 대신한다 |
+| `--selection-lag` | `5`. 종목과 비중을 정하는 날과 조정일 사이의 거래일 수. 정하는 날 거래가 없던 종목은 뽑지 않는다 |
+| `--return-source` | `adjusted`(수정주가) 또는 `total_return`(현금배당 포함) |
+
+- 출력: `rule_<이름>_daily.csv`(지수, 가장 큰 종목과 비중, 상위 두 종목 비중), `rule_<이름>_changes.csv`(조정일, 이유, 종목 수, 편도 회전율, 조정 전후 최대 비중). 거래비용은 넣지 않는다.
+- 비중 규칙은 `lib/weights_v2.py`에 있고 백테스트의 `weighting: "proportional"`과 같은 코드다. 설정 파일로 돌리려면 설정 레퍼런스의 해당 절을 본다.
+- 유동비율 자료가 없어 전체 상장주식수로 계산한다. 상장폐지되거나 다른 시장으로 옮긴 종목은 마지막 값으로 다음 조정일까지 둔다.
+
 ## 연구 DB 기록 (`--research-exp-id`)
 
 `scripts/run_cross_section_grid_v2.py --research-exp-id E-YYYY-MM-DD-NN [--research-db 경로]`는 grid를 실행한 뒤
@@ -913,3 +930,54 @@ config가 `configs/research/` 아래인데 이 옵션이 없으면 경고만 출
     - 맞는 제목이 없는 앵커(`###` 제목 등)와 코드 안의 링크는 바꾸지 않는다.
     - 아직 옮기지 않은 노트로 거는 링크는 그대로 두고 목록으로 보여 준다.
     - 바꾸기 전의 글은 `section_revisions`에 남는다. 노트를 옮길 때마다 다시 실행하면 된다.
+
+#### 정렬 규칙 다시 뽑기 (`scripts/research/run_sort_rule_repick.py`)
+
+정해진 날마다 과거 자료만으로 정렬 규칙을 채점해 롱·숏 상위 N개를 뽑고, 다음 뽑는 날까지 같은 금액으로 들고 간 하루 목표 비중표를 만든다. 실행: `--config JSON --out-dir 빈폴더 --experiment E-YYYY-MM-DD-NN`(연구 DB 실험 번호, 필수).
+
+- 필수 키
+  - `cache`(1시간봉 캐시 폴더), `factors`(지표 이름. 모든 지표가 있는 코인-일만 쓴다).
+  - `rules`: 아래 세 종류를 섞어 목록으로 적는다.
+    - `conditional`, `sequential`: 생존 판정 도구와 같은 형식.
+    - `{"independent": {"quantiles": 4, "factors": [...], "depth": 2}}`: 지표 `depth`개(2 또는 3, 기본 2)를 각각 전체 코인에서 나눠 겹친 칸을 쓴다. `quantiles` 기본 3, `factors` 기본은 전체. 동점은 종목 열 순서로 자르므로 생존 판정 도구의 교집합(평균 순위)과 경계 코인이 다를 수 있다.
+  - `train_start`, `pick_start`(첫 뽑는 날), `end_exclusive`. 학습은 `train_start`부터 뽑는 날 전날까지 늘어난다. 첫 뽑는 날 앞에 가장 긴 `hold_days`만큼 날이 있어야 한다.
+  - `repick`: `{"months": N, "day": 1~28}` 또는 `{"days": N}`.
+- 선택 키(기본값)
+  - `exclude`([]), `window`(7, 지표 관측일), `signal_hour`(23), `chunk_size`(5).
+  - `picks_per_side`(10), `min_signal_days`(20, 과거에 신호가 난 최소 일수), `positive_in_halves`(true, 코인 반반 × 보유 기간마다 알트 평균을 이겨야 함).
+  - `hold_days`([14, 28]): 채점과 목표 평균에 함께 쓴다. 여러 개면 평균한다.
+  - `score`(`mean`): 비용을 뺀 일평균 초과수익. `shrunk_mean`은 규칙의 각 조건이 내는 평균 효과 쪽으로 점수를 줄인다. 학습 56일 이상이 필요하다.
+  - `distinct`(`conditions`): 조건 묶음이 똑같은 규칙은 하나만 뽑는다. `depths`를 [1, 2]처럼 섞으면 "A"와 "A 다음 B"는 다른 규칙이라 둘 다 뽑힐 수 있다. `cell`은 순차 규칙에서 칸마다 하나, `none`은 제한 없음.
+  - `if_short`(`error`): 자격을 갖춘 규칙이 모자라면 멈춘다. `empty`면 그 방향을 비운다.
+  - `drop_small_weight`(0): 방향마다 작은 비중부터 이 비율만큼 버리고 나머지를 원래 합으로 키운다.
+  - `train_cost_bps`(7), `account_cost_bps`([15]): 편도 비용.
+- 출력: `weights_daily.parquet`, `weights.parquet`(시간봉), `picks.csv`, `days.csv`, `returns.parquet`, `summary.json`. 간이 계좌는 주문 단위와 증거금을 보지 않으므로 성과는 엔진으로 판단한다. 보유 중 가격이 끊겨 수익을 모르는 코인-일은 0으로 세고, 그 수와 비중 합을 `summary.json`의 `held_without_known_return`에 적고 경고한다.
+- 엔진에서 쓰기: `weights.parquet`를 이름을 바꿔 캐시 폴더에 넣고 `custom:이름`으로 읽어 `strategy_sleeves`의 `position_score_feature`로 쓴다(`weighting: fixed`, `fixed_weight: 1`, `rebalance_frequency: 1d`, 지연 0).
+  - 비중은 이미 다음 날 시가 기준이고 목표 평균도 들어 있다. 지연이나 `target_average`를 더하지 않는다.
+  - `custom:`으로 읽으면 표가 가격보다 먼저 끝날 때 엔진이 멈춘다. 다른 방법으로 읽으면 이 검사가 없다. 뒤를 0으로 채우면 전량 청산이 되므로 가격 끝까지 다시 만든다.
+- 지표·정렬·비중 계산은 `lib/sort_rules_v2.py`에 있고 바이낸스 라이브 비중(`binance_futures_live_design.md` 14절)과 함께 쓴다. 고치면 `rule_weights.py compare`로 예전 비중과 대조한다.
+- 닫힌 보류 기간이 섞이면 멈춘다. 비중만 만들어도 학습에 그 기간 수익을 쓰기 때문이다. 마지막 날에 뽑는 날이 걸리면 하루 더 있는 자료가 필요하다.
+
+## 두 전략 비교와 횟수 보정 샤프
+
+`scripts/research/analyze_strategy_uncertainty_v2.py`의 `--strategy` 방식이다. 기존 `--backtest-dir` 방식(벤치마크와 비교)과 함께 쓰지 않는다. 하루 수익으로 계산하고 `--out-dir`에 `strategy_check.json`을 쓴다.
+
+```
+py -X utf8 scripts/research/analyze_strategy_uncertainty_v2.py --strategy 백테스트A --compare-to 백테스트B --out-dir 폴더
+py -X utf8 scripts/research/analyze_strategy_uncertainty_v2.py --strategy 수익.parquet#열이름 --trials 시험한것들.parquet --out-dir 폴더
+```
+
+| 옵션 | 뜻 |
+| --- | --- |
+| `--strategy`, `--compare-to` | 백테스트 폴더, 또는 하루 수익 표(CSV·Parquet, 0.01 = 1%). 표에 열이 여럿이면 `경로#열이름`. 폴더는 시작 자금부터 계산하므로 첫날 비용이 들어간다. |
+| `--trials` | 전략을 고르기 전에 시험한 것 모두(표의 모든 열 또는 백테스트 폴더). 여러 번 쓸 수 있다. |
+| `--start-date`, `--end-date` | 쓸 기간. 두 전략은 겹치는 기간을 쓴다. 빠진 날은 0으로 채우지 않고 멈춘다. |
+| `--block-size` | 재추출 블록의 평균 날수. `auto`는 28일. |
+| `--bootstrap-reps` | 기본 5,000. |
+| 필요한 길이 | 블록 10개(28일이면 280일) 미만이면 멈추고, 30개(840일) 미만이면 `warning`을 적는다. 짧으면 운이 실제보다 작게 나온다. |
+| `--days-per-year` | 기본값은 주말 수익이 있으면 365, 없으면 252. |
+| `--not-binance-alts` | 바이낸스 알트 선물 수익이 아닐 때만 켠다. 끄면(기본) 알트 보류 기간이 섞인 수익에서 멈춘다. |
+
+- 비교: 샤프 차이와 하루 평균 수익 차이에 95% 구간을 붙인다. 두 전략에서 같은 날을 함께 뽑는다. CAGR과 낙폭(폴더는 원래 봉 기준)은 관측값만 낸다.
+- `Adjusted Sharpe`(횟수 보정 샤프): 모든 시험의 평균 수익을 0으로 맞추고 같은 날을 함께 뽑아, 그중 가장 좋은 것이 운만으로 이 전략만큼 나올 확률(`Adjusted P`)을 구해 샤프로 되돌린다. 서로 닮은 시험은 저절로 적게 세어진다. 증거의 세기를 나타낸 값이며 앞으로의 기대 샤프가 아니다. 저장하지 않은 시험과 시장 변화는 반영하지 못한다. 3년쯤 되는 자료에서도 조금 덜 깎는다(실력 없는 자료에서 5%여야 할 비율이 8~13%).
+- `Adjusted Sharpe Is Lower Bound`가 `true`이면 재추출 횟수가 모자라 더 높은 값을 가리지 못한 것이다. `--bootstrap-reps`를 늘린다.

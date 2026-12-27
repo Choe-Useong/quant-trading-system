@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Record the pending Korean stock rebalance as executed, by hand (live_common/completion.py)."""
 from __future__ import annotations
 
 import sys

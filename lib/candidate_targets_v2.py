@@ -661,7 +661,7 @@ def _build_strategy_sleeve_parts(
                                                       trim_start_mode=trim_start_mode)
         owner = cache_owner if cache_owner is not None else (feature_frames, warning_frame)
         cache_key = (tuple(id(item) for item in owner), _canonical_payload_key(sleeve["weight_spec"]),
-                     repr(universe_spec), str(selection_start),
+                     repr(universe_spec), tuple(sleeve.get("zero_markets") or ()), str(selection_start),
                      str(holding_eval_end) if universe_spec.holding is not None else None)
         cached = part_cache.get(cache_key) if part_cache is not None else None
         if cached is not None and len(cached[0]) == len(owner) and all(a is b for a, b in zip(cached[0], owner)):
@@ -675,6 +675,9 @@ def _build_strategy_sleeve_parts(
         frame = build_weight_frame_v2(universe_result.selection_mask, weight_spec, feature_frames,
                                       base_eligible_mask=universe_result.base_eligible_mask)
         del universe_result
+        if sleeve.get("zero_markets"):
+            # The sleeve never owns them, so their share stays in cash and other sleeves keep theirs.
+            frame = frame.drop(columns=sleeve["zero_markets"], errors="ignore")
         change_only = is_change_only_weight_output(weight_spec)
         if change_only:
             frame = frame.ffill().fillna(0.0)

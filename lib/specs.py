@@ -355,6 +355,12 @@ class WeightSpec:
     long_filter: RankFilterSpec | FilterStageSpec | None = None
     short_filter: RankFilterSpec | FilterStageSpec | None = None
     target_average: TargetAverageSpec | None = None
+    # weighting="proportional": weights follow position_score_feature, none above max_asset_weight. A weight
+    # closing above breach_weight between resets is cut back to max_asset_weight breach_lag rows later.
+    max_asset_weight: float | None = None
+    breach_weight: float | None = None
+    breach_lag: int = 1
+    breach_price_feature: str = "trade_price"
 
     def resolved_name(self) -> str:
         prefix = self.universe_name or "universe"
@@ -456,6 +462,13 @@ class WeightSpec:
                 f"{exposure_suffix}"
                 f"{defensive_suffix}"
             )
+        if self.weighting == "proportional":
+            score_token = str(self.position_score_feature).replace(":", "_").replace("/", "_")
+            cap_suffix = "" if self.max_asset_weight is None else f"_cap{self.max_asset_weight:g}"
+            if self.breach_weight is not None:
+                cap_suffix += f"_breach{self.breach_weight:g}lag{self.breach_lag}"
+            return (f"{prefix}__proportional_{schedule_suffix}_gross{self.gross_exposure:g}"
+                    f"_{score_token}_lag{self.position_score_lag}{cap_suffix}{exposure_suffix}{defensive_suffix}")
         if self.weighting == "feature_value":
             score_suffix = ""
             if self.position_score_feature:

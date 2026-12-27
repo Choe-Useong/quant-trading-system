@@ -22,7 +22,15 @@ ENTRY_ELIGIBILITY_FRAME = "__universe_entry_eligible__"
 
 
 def validate_holding_selection_config(universe: UniverseSpec, weight, backtest: dict) -> None:
-    """Keep the optional target holding clock ahead of allocation and execution."""
+    """Keep the optional target holding clock ahead of allocation and execution.
+
+    Also refuses a breach check with execution at the open: its cut follows prices up to the close of the
+    row it is applied on.
+    """
+    if getattr(weight, "breach_weight", None) is not None and (
+            "open" in str(backtest.get("price_column", "")).lower()
+            or str(backtest.get("engine", "vectorbt")).lower() != "vectorbt"):
+        raise ValueError("breach_weight requires engine='vectorbt' and execution at the close, not at the open")
     if universe.holding is None:
         return
     if getattr(weight, "target_average", None) is not None:

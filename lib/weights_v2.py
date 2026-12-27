@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import re
+from typing import Iterator, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -46,6 +47,10 @@ def _rebalance_mask(index: pd.Index, frequency: str) -> pd.Series:
         keys = pd.Index([f"{ts.year}-{ts.month:02d}" for ts in timestamps], dtype="object")
     elif frequency in {"quarterly", "quarter", "q"}:
         keys = pd.Index([f"{ts.year}-Q{((ts.month - 1) // 3) + 1}" for ts in timestamps], dtype="object")
+    elif frequency == "quarter_end":
+        # Last row of each quarter; the newest row never counts, because the quarter may not be over.
+        quarters = np.asarray(timestamps.year * 4 + timestamps.quarter)
+        return pd.Series(np.append(quarters[1:] != quarters[:-1], False)[:len(index)], index=index)
     elif frequency in {"semiannual", "semi_annually", "half_year", "half-year"}:
         keys = pd.Index([f"{ts.year}-H{1 if ts.month <= 6 else 2}" for ts in timestamps], dtype="object")
     else:
@@ -369,6 +374,130 @@ def _feature_value_target_frame(
         rebalance_target = rebalance_target.mul(exposure_scale.loc[rebalance_index], axis=0)
     target.loc[rebalance_index, :] = rebalance_target.fillna(0.0)
     return target
+
+
+# capped_weights and iter_held_weights are also used by scripts/research/analyze_kr_index_replication.py,
+# so the research index and weighting="proportional" follow the same rule.
+def capped_weights(sizes: pd.Series, limit: float | None) -> pd.Series:
+    """Weights summing to 1 with none above ``limit``; the excess goes to the other assets pro rata."""
+    w = sizes / sizes.sum()
+    if limit is None:
+        return w
+    if limit * len(w) < 1.0:
+        raise ValueError(f"a {limit:.0%} cap cannot be met with {len(w)} assets")
+    at_cap = pd.Series(False, index=w.index)
+    while (w > limit + 1e-12).any():
+        at_cap |= w >= limit - 1e-12
+        rest = sizes.where(~at_cap, 0.0)
+        w = (rest / rest.sum() * (1.0 - limit * at_cap.sum())).where(~at_cap, limit)
+    return w
+
+
+class HeldWeights(NamedTuple):
+    row: int
+    growth: float               # value of the holdings relative to the previous row
+    weights: pd.Series          # after this row's close, any change included
+    reason: str                 # "reset", "breach" or "" when nothing was traded
+    before: pd.Series | None    # weights just before the change (None on the first reset)
+
+
+def iter_held_weights(resets: dict[int, pd.Series], growth: pd.DataFrame, *, asset_cap: float | None = None,
+                      breach_weight: float | None = None, breach_lag: int = 1) -> Iterator[HeldWeights]:
+    """Follow the holdings row by row from the first reset; nothing is traded between the changes.
+
+    resets: row number -> weights applied at that row's close (an empty series means cash).
+    growth: price relative of each row to the previous one, without NaN.
+    Breach (the DAX intra-quarter rule): when a weight closes above ``breach_weight``, every asset above
+    ``asset_cap`` is cut back to it. The cut is computed from that close and applied ``breach_lag`` rows
+    later. Breaches up to and including that row do not start another one (DAX guide 5.11.2), and a reset
+    on the way replaces it.
+    """
+    if breach_weight is not None and (asset_cap is None or breach_weight <= asset_cap):
+        raise ValueError("the breach weight needs a cap below it")
+    if breach_lag < 1:
+        raise ValueError("the breach lag must be >= 1")
+    weights, pending = None, None
+    for i in range(min(resets, default=len(growth)), len(growth)):
+        gain = 1.0
+        if weights is not None and len(weights):
+            drifted = weights * growth.iloc[i][weights.index]
+            gain = float(drifted.sum())
+            weights = drifted / drifted.sum()
+        before, reason = weights, ""
+        if i in resets:
+            weights, reason, pending = resets[i], "reset", None
+        elif pending is not None and i == pending[0]:
+            cut = weights * pending[1]
+            weights, reason, pending = cut / cut.sum(), "breach", None
+        # not on a row weights change: breaches from t+1 to the implementation row are ignored
+        if not reason and pending is None and breach_weight is not None and len(weights) \
+                and float(weights.max()) > breach_weight:
+            pending = (i + breach_lag, capped_weights(weights, asset_cap) / weights)
+        yield HeldWeights(i, gain, weights, reason, before)
+
+
+def _validate_proportional(spec: WeightSpec) -> None:
+    if spec.weighting != "proportional":
+        if spec.max_asset_weight is not None or spec.breach_weight is not None:
+            raise ValueError("max_asset_weight and breach_weight require weighting='proportional'")
+        return
+    if not spec.position_score_feature:
+        raise ValueError("position_score_feature must be provided for proportional weighting in weights_v2")
+    if is_change_only_weight_output(spec):
+        # A reset to the same target still trades back the drift; change_only output would drop it.
+        raise ValueError("proportional weighting cannot be combined with change_only output")
+    if spec.max_asset_weight is not None and not 0.0 < float(spec.max_asset_weight) <= 1.0:
+        raise ValueError("max_asset_weight must be in (0, 1]")
+    if spec.breach_weight is None:
+        return
+    if not 0.0 < float(spec.breach_weight) < 1.0:
+        raise ValueError("breach_weight must be between 0 and 1")
+    if type(spec.breach_lag) is not int or spec.breach_lag < 1:
+        raise ValueError("breach_lag must be a positive integer")
+    # Those options change the weights between resets, so the drift followed here would be wrong.
+    if (spec.gross_exposure != 1.0 or spec.gross_exposure_feature or spec.gross_exposure_update_frequency
+            or spec.defensive_sleeve is not None or spec.portfolio_vol_target is not None or spec.hedge is not None):
+        raise ValueError("breach_weight cannot be combined with gross exposure, defensive_sleeve, "
+                         "portfolio_vol_target or hedge settings")
+
+
+def _proportional_target_frame(
+    selection_mask: pd.DataFrame,
+    spec: WeightSpec,
+    feature_frames: dict[str, pd.DataFrame] | None,
+    position_scores: pd.DataFrame,
+    exposure_scale: pd.Series | None,
+    rebalance_dates: pd.Series,
+) -> pd.DataFrame:
+    """Weights proportional to the score (e.g. market cap), capped per asset; breach cuts add rows between resets."""
+    sizes = position_scores.where(selection_mask.fillna(False).astype(bool), 0.0).to_numpy(dtype=float)
+    columns = selection_mask.columns
+    values = np.full(sizes.shape, np.nan)
+    resets = {}
+    for row in np.flatnonzero(rebalance_dates.to_numpy(dtype=bool)):
+        members = np.flatnonzero(sizes[row] > 0.0)
+        size = pd.Series(sizes[row, members], index=members)
+        try:
+            resets[int(row)] = capped_weights(size, spec.max_asset_weight) if len(size) else size
+        except ValueError as exc:
+            raise ValueError(f"{selection_mask.index[row]}: {exc}") from exc
+    if spec.breach_weight is None:
+        changes = resets.items()
+    else:
+        name = str(spec.breach_price_feature)
+        if feature_frames is None or name not in feature_frames:
+            raise ValueError(f"Missing breach price feature for weights_v2: {name}")
+        prices = feature_frames[name].reindex(index=selection_mask.index, columns=columns).astype(float).ffill()
+        growth = (prices / prices.shift(1)).fillna(1.0)
+        growth.columns = range(len(columns))
+        changes = [(held.row, held.weights) for held in iter_held_weights(
+            resets, growth, asset_cap=spec.max_asset_weight, breach_weight=spec.breach_weight,
+            breach_lag=spec.breach_lag) if held.reason]
+    for row, weights in changes:
+        values[row] = 0.0
+        values[row, weights.index.to_numpy(dtype=int)] = weights.to_numpy() * float(spec.gross_exposure)
+    target = pd.DataFrame(values, index=selection_mask.index, columns=columns)
+    return target if exposure_scale is None else target.mul(exposure_scale, axis=0)
 
 
 def _long_short_signals(selection, spec, frames, base_eligible_mask):
@@ -1260,6 +1389,7 @@ def build_weight_frame_v2(
             # Continuously changing member weights would turn change_only into
             # per-bar rebalancing of every held market.
             raise ValueError("Side weight features cannot be combined with change_only output")
+    _validate_proportional(spec)
     if spec.target_average is not None:
         return _target_average_frame(selection_mask, spec, feature_frames, base_eligible_mask)
     if spec.weighting == "long_short_equal":
@@ -1493,6 +1623,12 @@ def _build_weight_frame_v2(
             feature_frames,
         )
 
+    if spec.weighting == "proportional":
+        return _apply_defensive_sleeve_target_frame(
+            _proportional_target_frame(selection_mask, spec, feature_frames, position_scores, exposure_scale,
+                                       rebalance_dates),
+            spec, feature_frames)
+
     if spec.weighting == "listed_fixed":
         return _apply_defensive_sleeve_target_frame(
             _listed_fixed_target_frame(
@@ -1533,8 +1669,8 @@ def _build_weight_frame_v2(
         )
 
     raise ValueError(
-        "frame_v2 currently supports equal, long_short_equal, fixed, rank_fixed, listed_fixed, feature_value, hrp, "
-        "and cluster_equal weighting only"
+        "frame_v2 currently supports equal, long_short_equal, fixed, rank_fixed, listed_fixed, feature_value, "
+        "proportional, hrp, and cluster_equal weighting only"
     )
 
 

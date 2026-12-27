@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Another name for scripts/research/analyze_spa.py."""
 from __future__ import annotations
 
 import sys

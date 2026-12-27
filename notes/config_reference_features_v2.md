@@ -52,7 +52,8 @@
 }
 ```
 
-지원 연산자는 `gt`, `ge`, `lt`, `le`, `eq`, `ne`다.
+지원 연산자는 `gt`, `ge`, `lt`, `le`, `eq`, `ne`다. 다른 피처와 비교하려면 `right_value` 대신 `right_feature`에
+피처 이름을 적는다.
 
 ### 3. breadth
 
@@ -156,6 +157,9 @@
 | `custom:fundamental_outstanding_share_ratio` | 유통주식수 / 발행주식수 |
 | `custom:fundamental_outstanding_market_cap` | 시가총액에 유통주식 비율을 적용한 시가총액 |
 | `custom:fundamental_stock_issuance_available`, `custom:fundamental_outstanding_share_available` | 주식발행 공시 및 유통주식 지표 사용 가능 여부 |
+| `custom:fundamental_preferred_outstanding_share_ratio` | 상장 우선주 종목의 유통주식 / 발행주식. 같은 공시에서 발행주식수가 상장주식수와 맞는 우선주 행에서 구하고, 여러 우선주가 한 행에 합쳐 적혔으면 합계가 맞을 때 그 비율을 함께 쓴다 |
+| `custom:fundamental_company_outstanding_market_cap` | 회사 유통 시가총액: 보통주 유통 시가총액 + 같은 회사 상장 우선주 시가총액 × 우선주 유통 비율(비율을 모르면 1). 우선주 코드는 보통주 코드 앞 5자리 + 0으로 묶는다. 보통주 값이 없으면 비운다 |
+| `custom:fundamental_company_preferred_treasury_known` | 1 = 상장 우선주가 없거나 모든 우선주의 자기주식을 확인함, 0 = 자기주식을 모르는 우선주가 있어 빼지 않고 더함 |
 | `custom:fundamental_net_share_supply_latest_fy_change` | 최근 완료 사업연도의 분할조정 유통주식수 전년 대비 변화율 |
 | `custom:fundamental_net_share_supply_latest_fy_available` | 연속된 두 사업연도의 유통주식수 변화율 사용 가능 여부 |
 | `custom:fundamental_cash_dividend_ttm_amount_proxy` | 주당배당금과 배당기준일 발행주식수로 추정한 최근 달력 12개월 보통주 현금배당 총액 |
@@ -163,6 +167,8 @@
 | `custom:fundamental_cash_dividend_latest_fy_amount_proxy` | 기업별 최근 완료 사업연도에 속한 보통주 현금배당 총액 추정치 |
 | `custom:fundamental_cash_dividend_latest_fy_available` | 최근 완료 사업연도 배당총액의 지급일·배당기준일 주식수 연결이 완전한지 여부 |
 | `custom:financial_sector_flag` | 1 = 은행·보험·증권·기타금융(일반 지주회사 제외)·리츠, 0 = 그 외. 재무 캐시 빌드 `--include-financial-sector-flag`로 만들며 규칙은 아래 연간 재무값 절 |
+
+주식 수 프레임은 공시 접수 다음 날부터 쓰고, 결산일이 지금 값보다 새롭거나 같은 공시만 값을 바꾼다(옛 보고서의 늦은 정정은 새 값을 덮지 않는다, DATA-052). 원천은 금융위 주식발행정보(사업보고서, 정정되면 마지막 정정만 남음)다. 재무 캐시 빌드 `--include-dart-share-counts`를 켜면 DART 정기보고서 주식 총수(`update_kr_stock_fundamentals.py --share-counts-only`, 분기·반기 포함)와 정정 전 원래 보고서 본문의 "주식의 총수" 표(`--share-count-documents-only`)를 더하고, 합계 행의 발행주식수가 상장 보통주 수와 같으면 합계 행을 보통주 행으로 쓴다(의결권 유무로 나눠 적은 공시, 보통주 행 숫자가 서로 안 맞는 공시). 두 다운로드는 한 번에 보낼 요청 수 상한(`--share-count-max-requests`, `--share-count-document-max-requests`)이 있고, `--share-count-priority-codes`의 종목부터 받는다.
 
 배당수익률은 `fundamental_cash_dividend_ttm_amount_proxy`를
 `market_cap`으로 나누어 계산합니다. 주당배당금을 배당기준일의
@@ -324,7 +330,13 @@
   회사입니다(SK·CJ·LG 등). 업종코드로는 금융지주와 일반 지주를 가를 수 없고, 금융지주회사가 아닌
   회사는 상호에 그 문자를 쓸 수 없습니다(금융지주회사법 제5조의3). 리츠는 상호의 "부동산투자회사"
   (부동산투자회사법상 의무 명칭)로 모든 날짜에 1입니다. 업종코드는 현재 기업개황 값이라 시점 기준이
-  아닙니다. 소스 캐시에 `industry_id`·`industry_labels.json`이, 회사 매핑에 `induty_code`가 있어야 합니다.
+  아닙니다. 코스피 날의 기타금융은 업종코드가 금융(KSIC 64·65·66)일 때만 1입니다(KRX가 2017-07~2019-05쯤
+  코스피 사업 지주회사를 기타금융으로 분류해서, DATA-046). 업종코드가 빈 회사는 그대로 둡니다. 세 자리 `649`는
+  창업투자회사도 있어 금융으로 두고, 사업보고서로 금융이 아님을 확인한 9곳(빌더의 `CHECKED_NON_FINANCIAL_649`)만
+  모든 날짜에 뺍니다. 확인 안 된 코스피 `649` 회사는 진단의 `kospi_other_finance_649_unchecked`에 나옵니다.
+  코스닥 날은 이 규칙을 쓰지 않습니다(현재 업종코드로 옛 날짜를 고치면 나중에 합병한 스팩 등이 미래 정보로 바뀜).
+  회사 매핑 행이 없는 우선주는 보통주의 상호·업종코드를 씁니다. 소스 캐시에 `industry_id`·`industry_labels.json`·
+  `market_code`가, 회사 매핑에 `induty_code`가 있어야 합니다.
 - 회사 매핑(`fundamental_corp_map.parquet`)의 `induty_code`는 OpenDART 기업개황의 업종코드입니다.
   새 회사는 일반 갱신에서 함께 저장되고, 기존 행의 빈 값은
   `update_kr_stock_fundamentals.py --company-industry-only`로 채웁니다(다른 열은 바꾸지 않음).
@@ -424,11 +436,18 @@
 |---|---|---|
 | `simple_return` | `window`, `missing_policy` | `price / price.shift(window) - 1`. `skip`(기본)는 유효 관측 기준, `preserve`는 원본 행 기준으로 결측 보존 |
 | `momentum` | `window` | 가격 모멘텀 계열 |
+| `delta` | `periods` | 현재 값에서 `periods`행 전 값을 뺀 차이. 기본 1 |
 | `rolling_mean` | `window` | rolling 평균 |
 | `ewma` | `window` | EMA. 첫 window개 유효값의 SMA로 시작하고 이후 alpha=2/(window+1)로 갱신 |
+| `wma` | `window` | 최근 값일수록 큰 가중치(1, 2, …, window)를 주는 이동평균 |
 | `vwma` | `window`, `reference` | 거래량가중이평. reference는 거래량 원본 컬럼 또는 거래량 피처 이름 |
 | `rolling_sum` | `window` | rolling 합 |
 | `rolling_std` | `window` | rolling 표준편차 |
+| `rolling_max` | `window` | 최근 `window`개 값의 최댓값(현재 값 포함) |
+| `rolling_zscore` | `window` | (현재 값 − 최근 `window`개 평균) / 표준편차. 표준편차가 0이면 결측 |
+| `expanding_std` | `min_periods` | 처음부터 현재까지 모든 값의 표준편차. 값이 `min_periods`개 모이기 전은 결측 |
+| `expanding_percentile` | `min_periods` | 처음부터 현재까지의 값 가운데 현재 값의 분위(0~1, 클수록 높은 값). 값이 `min_periods`개 모이기 전은 결측 |
+| `true_range` | `low`, `close` | 고가 source에 적용한다. 고가−저가, 고가와 직전 종가의 차이, 저가와 직전 종가의 차이 가운데 가장 큰 값. 기본 `low_price`, `trade_price` |
 | `rolling_percentile` | `window` | 현재 값의 rolling 분위 |
 | `downside_vol` | `window`, `annualize` | 하락 수익률만 이용한 변동성 |
 | `rolling_drawdown_min` | `window` | rolling 기간 내 최대 낙폭 계열 |
@@ -453,10 +472,19 @@
 | `mask_by_feature` | `feature` | 다른 피처가 켜진 곳만 남김 |
 | `select_by_state` | `state_<값>_feature`, `default_feature` | 상태값에 따라 사용할 피처를 선택 |
 | `clip` | `lower`, `upper` | 값 상하한 제한 |
+| `abs` | 없음 | 절댓값 |
+| `log` | `mode` | 자연로그. 기본 `log`는 0 이하를, `log1p`(1을 더한 뒤 로그)는 음수를 결측으로 둠 |
+| `elementwise_min`, `elementwise_max` | `reference` | 같은 날짜·종목에서 기준 피처와 비교해 작은 값 또는 큰 값. 한쪽이 결측이면 결측 |
+| `gaussian_signed` | 없음 | `x × exp(−x²/2)`. 부호는 유지하고 0에서 멀리 떨어진 극단값의 영향을 줄임 |
+| `linear_ramp_weight` | `start`, `end`, `min_weight`, `max_weight` | 값이 `start`에서 `end`로 커질 때 비중 배수를 `min_weight`에서 `max_weight`(기본 1)까지 직선으로 올림. 범위 밖은 양 끝 값 |
+| `stepped_cap_weight` | `start`, `end`, `min_weight`, `steps` | 값이 `start` 이하이면 1, 커질수록 `steps`단계로 낮춰 `end` 이상이면 `min_weight` |
+| `hump_step_weight` | `entry`, `peak`, `exit`, `min_weight`, `end_weight`, `steps` | 값이 `entry` 이하이면 0, `entry`를 넘으면 `min_weight`에서 단계로 올려 `peak`에서 1, 이후 단계로 낮춰 `exit` 이상이면 `end_weight` |
+| `hmm_filtered_state` | `momentum_short_bars`, `momentum_long_bars`, `vol_bars`, `states`, `warmup_bars`, `refit_every_bars`, `random_state`, `n_iter` | 가격의 수익률·모멘텀 2종·변동성으로 은닉 마르코프 모형을 학습해 가장 확률이 높은 상태 번호를 냄 |
+| `hmm_filtered_prob` | `target_state`와 위 params | 같은 모형에서 `target_state` 상태일 확률 |
 | `target_vol_weight` | `target_annual_vol`, `periods_per_year`, `min_weight`, `max_weight` | 실현변동성을 목표 연환산 변동성에 맞추는 종목별 비중 배수 |
 | `quantize_weight` | `step_size`, `rounding`, `min_weight`, `max_weight` | 연속형 비중 배수를 일정한 단계로 변환 |
 | `rolling_beta` | `reference`, `window` | 기준 피처 대비 과거 `window`행의 롤링 베타. 완전한 유효 관측 구간 필요 |
-| `shift` | `periods` | row 기준 lag |
+| `shift` | `periods` | 종목마다 값이 있는 관측 기준 lag(결측 행은 세지 않고, 결과도 값이 있는 행에만 생김). 달력 행 기준으로 밀려면 universe 필터의 `lag`를 쓴다(DATA-054) |
 | `age_days` | 없음 | 종목별 입력의 첫 유효값 시각부터 현재 행까지의 경과일(소수). 입력이 결측인 칸은 NaN |
 
 `age_days`는 상장 후 경과일 용도로 가격 source(`trade_price`)에 바로 적용한다. rolling 계열
@@ -475,6 +503,11 @@
 
 `new30`은 상장 전 NaN, 이후 0/1이며 `mask_by_feature`의 `feature`로 쓸 수 있다.
 "N일 이상"만 필요하면 유니버스 `min_age_days`도 같은 방식으로 경과일을 계산한다.
+
+`hmm_filtered_state`와 `hmm_filtered_prob`는 `warmup_bars`(기본 `momentum_long_bars`의 2배)만큼
+쌓인 뒤부터 값을 내고, `refit_every_bars`(기본 `momentum_long_bars`)행마다 그 전까지의 자료만으로
+다시 학습한다. 기본 `states`는 3이다. 상태 번호에는 상승·하락 같은 뜻이 정해져 있지 않고, 다시 학습할
+때마다 같은 번호가 다른 상태를 가리킬 수 있다.
 
 `calendar_start_value`는 기간 시작 시각의 원래 행만 읽는다. 예를 들어 `opening_price`에
 `{"kind":"calendar_start_value","params":{"freq":"W-SUN"}}`를 적용하면 UTC 월요일

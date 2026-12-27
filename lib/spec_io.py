@@ -279,7 +279,7 @@ def _load_weight_side_filter(item):
     return FilterStageSpec(mode=mode, filters=tuple(_load_rank_filter_spec(value) for value in filters))
 
 
-STRATEGY_SLEEVE_KEYS = frozenset({"name", "capital", "universe_spec", "weight_spec"})
+STRATEGY_SLEEVE_KEYS = frozenset({"name", "capital", "universe_spec", "weight_spec", "zero_markets"})
 
 
 def load_strategy_sleeves_from_payload(payload: dict) -> tuple[dict, ...] | None:
@@ -287,7 +287,9 @@ def load_strategy_sleeves_from_payload(payload: dict) -> tuple[dict, ...] | None
 
     Each sleeve keeps its own universe/weight payloads; they are loaded by the
     ordinary loaders when the sleeve is built. capital scales the sleeve's
-    account-equity target weights and may sum above one.
+    account-equity target weights and may sum above one. zero_markets are ranked
+    and counted like any market, then dropped from the sleeve's finished targets
+    without giving their weight to the others (excluded_markets acts before ranking).
     """
     if not isinstance(payload, dict) or "strategy_sleeves" not in payload:
         return None
@@ -320,7 +322,11 @@ def load_strategy_sleeves_from_payload(payload: dict) -> tuple[dict, ...] | None
         universe = item.get("universe_spec")
         if universe is not None and not isinstance(universe, dict):
             raise ValueError(f"Strategy sleeve {name} universe_spec must be an object")
-        sleeves.append({"name": name, "capital": float(capital), "universe_spec": universe, "weight_spec": weight})
+        zero_markets = item.get("zero_markets") or []
+        if not isinstance(zero_markets, list) or any(not isinstance(m, str) or not m.strip() for m in zero_markets):
+            raise ValueError(f"Strategy sleeve {name} zero_markets must be a list of markets")
+        sleeves.append({"name": name, "capital": float(capital), "universe_spec": universe, "weight_spec": weight,
+                        "zero_markets": sorted({m.strip().upper() for m in zero_markets})})
     return tuple(sleeves)
 
 
@@ -398,6 +404,10 @@ def load_weight_spec_from_payload(payload: dict) -> WeightSpec:
         rebalance_frequency = target_average.frequency
     return WeightSpec(
         target_average=target_average,
+        max_asset_weight=payload.get("max_asset_weight"),
+        breach_weight=payload.get("breach_weight"),
+        breach_lag=payload.get("breach_lag", 1),
+        breach_price_feature=str(payload.get("breach_price_feature", "trade_price")),
         weighting=payload.get("weighting", "equal"),
         long_exposure=payload.get("long_exposure", 0.5),
         short_exposure=payload.get("short_exposure", 0.5),

@@ -1,0 +1,460 @@
+{
+  "candle_dir": "data/stocks/daily",
+  "source_cache_dir": "data/stocks_cache/kr_stock_daily",
+  "out_dir": "data/grid/kr_index_kospi_top200_value_cap15_v2",
+  "run_name_template": "kr_index_top200_value_{denominator}",
+  "compute_rolling_ir": false,
+  "print_run_summaries": false,
+  "save_run_artifacts": false,
+  "shared_feature_spec_template": [
+    {
+      "source": "market_cap",
+      "steps": [],
+      "column_name": "market_cap_raw"
+    },
+    {
+      "source": "market_code",
+      "steps": [],
+      "column_name": "market_code_raw"
+    },
+    {
+      "source": "custom:common_share_flag",
+      "steps": [],
+      "column_name": "common_share_flag_raw"
+    },
+    {
+      "source": "candle_acc_trade_volume",
+      "steps": [],
+      "column_name": "volume_raw"
+    },
+    {
+      "source": "marcap_available",
+      "steps": [],
+      "column_name": "marcap_available_raw"
+    },
+    {
+      "source": "total_return_price",
+      "steps": [],
+      "column_name": "total_return_price_raw"
+    },
+    {
+      "compare": {
+        "left_feature": "market_code_raw",
+        "operator": "eq",
+        "right_value": 1.0
+      },
+      "column_name": "is_kospi"
+    },
+    {
+      "compare": {
+        "left_feature": "common_share_flag_raw",
+        "operator": "eq",
+        "right_value": 1.0
+      },
+      "column_name": "is_common"
+    },
+    {
+      "compare": {
+        "left_feature": "volume_raw",
+        "operator": "gt",
+        "right_value": 0.0
+      },
+      "column_name": "has_volume"
+    },
+    {
+      "logical": {
+        "operator": "and",
+        "features": [
+          "is_kospi",
+          "is_common",
+          "has_volume"
+        ]
+      },
+      "column_name": "kospi_traded"
+    },
+    {
+      "source": "market_cap",
+      "steps": [
+        {
+          "kind": "mask_by_feature",
+          "params": {
+            "feature": "kospi_traded"
+          }
+        },
+        {
+          "kind": "cross_rank",
+          "params": {
+            "descending": true
+          }
+        }
+      ],
+      "column_name": "size_rank_all"
+    },
+    {
+      "source": "trade_price",
+      "steps": [
+        {
+          "kind": "age_days",
+          "params": {}
+        }
+      ],
+      "column_name": "listing_age_days"
+    },
+    {
+      "compare": {
+        "left_feature": "listing_age_days",
+        "operator": "ge",
+        "right_value": 80.0
+      },
+      "column_name": "listed_80_days"
+    },
+    {
+      "compare": {
+        "left_feature": "size_rank_all",
+        "operator": "le",
+        "right_value": 50.0
+      },
+      "column_name": "among_top50"
+    },
+    {
+      "logical": {
+        "operator": "or",
+        "features": [
+          "listed_80_days",
+          "among_top50"
+        ]
+      },
+      "column_name": "listed_or_top50"
+    },
+    {
+      "logical": {
+        "operator": "and",
+        "features": [
+          "kospi_traded",
+          "listed_or_top50"
+        ]
+      },
+      "column_name": "eligible"
+    },
+    {
+      "source": "market_cap",
+      "steps": [
+        {
+          "kind": "mask_by_feature",
+          "params": {
+            "feature": "eligible"
+          }
+        },
+        {
+          "kind": "cross_rank",
+          "params": {
+            "descending": true
+          }
+        },
+        {
+          "kind": "shift",
+          "params": {
+            "periods": 5
+          }
+        },
+        {
+          "kind": "calendar_hold",
+          "params": {
+            "freq": "Q",
+            "hold_periods": 1,
+            "signal_timing": "same_period",
+            "broadcast_sparse": true
+          }
+        }
+      ],
+      "column_name": "size_rank"
+    },
+    {
+      "compare": {
+        "left_feature": "size_rank",
+        "operator": "le",
+        "right_value": 180.0
+      },
+      "column_name": "enters"
+    },
+    {
+      "compare": {
+        "left_feature": "size_rank",
+        "operator": "gt",
+        "right_value": 220.0
+      },
+      "column_name": "leaves"
+    },
+    {
+      "state": {
+        "entry_feature": "enters",
+        "exit_feature": "leaves"
+      },
+      "column_name": "kept"
+    },
+    {
+      "components": [
+        {
+          "feature_column": "kept",
+          "weight": 10000.0
+        },
+        {
+          "feature_column": "size_rank",
+          "weight": -1.0
+        }
+      ],
+      "combine": "weighted_sum",
+      "column_name": "selection_score"
+    },
+    {
+      "source": "custom:fundamental_fact_q_owners_equity",
+      "steps": [],
+      "column_name": "owners_equity_raw"
+    },
+    {
+      "source": "custom:financial_sector_flag",
+      "steps": [],
+      "column_name": "financial_sector_raw"
+    },
+    {
+      "compare": {
+        "left_feature": "owners_equity_raw",
+        "operator": "gt",
+        "right_value": 0.0
+      },
+      "column_name": "equity_positive"
+    },
+    {
+      "compare": {
+        "left_feature": "financial_sector_raw",
+        "operator": "eq",
+        "right_value": 0.0
+      },
+      "column_name": "non_financial"
+    },
+    {
+      "source": "market:KOSPI:index_price",
+      "steps": [
+        {
+          "kind": "age_days",
+          "params": {}
+        }
+      ],
+      "column_name": "days_since_index_start"
+    },
+    {
+      "compare": {
+        "left_feature": "days_since_index_start",
+        "operator": "ge",
+        "right_value": 910.0
+      },
+      "column_name": "after_base_date"
+    },
+    {
+      "source": "custom:fundamental_outstanding_market_cap",
+      "steps": [],
+      "column_name": "common_outstanding_mcap_raw"
+    },
+    {
+      "source": "custom:fundamental_company_outstanding_market_cap",
+      "steps": [],
+      "column_name": "company_outstanding_mcap_raw"
+    },
+    {
+      "logical": {
+        "operator": "and",
+        "features": [
+          "eligible",
+          "equity_positive",
+          "non_financial"
+        ]
+      },
+      "column_name": "value_usable"
+    }
+  ],
+  "feature_spec_template": [
+    {
+      "source": "custom:fundamental_fact_q_owners_equity",
+      "steps": [
+        {
+          "kind": "ratio_to_reference",
+          "params": {
+            "reference": "{denominator}"
+          }
+        },
+        {
+          "kind": "mask_by_feature",
+          "params": {
+            "feature": "value_usable"
+          }
+        },
+        {
+          "kind": "cross_percentile",
+          "params": {
+            "descending": false
+          }
+        }
+      ],
+      "column_name": "bp_percentile"
+    },
+    {
+      "source": "custom:fundamental_fact_ttm_owners_net_income",
+      "steps": [
+        {
+          "kind": "ratio_to_reference",
+          "params": {
+            "reference": "{denominator}"
+          }
+        },
+        {
+          "kind": "mask_by_feature",
+          "params": {
+            "feature": "value_usable"
+          }
+        },
+        {
+          "kind": "cross_percentile",
+          "params": {
+            "descending": false
+          }
+        }
+      ],
+      "column_name": "ep_percentile"
+    },
+    {
+      "components": [
+        {
+          "feature_column": "bp_percentile",
+          "weight": 0.5
+        },
+        {
+          "feature_column": "ep_percentile",
+          "weight": 0.5
+        }
+      ],
+      "combine": "weighted_sum",
+      "column_name": "value_score"
+    }
+  ],
+  "universe_spec_template": {
+    "name": "{run_name}",
+    "feature_column": "selection_score",
+    "lag": 0,
+    "mode": "all",
+    "ascending": false,
+    "value_filters": [
+      {
+        "feature_column": "marcap_available_raw",
+        "operator": "ge",
+        "value": 1.0,
+        "lag": 0
+      },
+      {
+        "feature_column": "eligible",
+        "operator": "eq",
+        "value": 1.0,
+        "lag": 5
+      },
+      {
+        "feature_column": "after_base_date",
+        "operator": "eq",
+        "value": 1.0,
+        "lag": 0
+      }
+    ],
+    "excluded_markets": [
+      "0030R0",
+      "088260",
+      "088980",
+      "094800",
+      "119250",
+      "138440",
+      "140910",
+      "145270",
+      "149130",
+      "204210",
+      "293940",
+      "330590",
+      "334890",
+      "338100",
+      "348950",
+      "350520",
+      "357120",
+      "357250",
+      "357430",
+      "365550",
+      "377190",
+      "395400",
+      "396690",
+      "400760",
+      "404990",
+      "415640",
+      "417310",
+      "432320",
+      "448730",
+      "451800",
+      "481850"
+    ],
+    "filter_stages": [
+      {
+        "mode": "sequential",
+        "filters": [
+          {
+            "feature_column": "selection_score",
+            "mode": "top_n",
+            "top_n": 200,
+            "ascending": false,
+            "scope": "filtered",
+            "lag": 0
+          },
+          {
+            "feature_column": "value_score",
+            "mode": "quantile",
+            "quantiles": 2,
+            "bucket_values": [
+              1
+            ],
+            "ascending": false,
+            "scope": "filtered",
+            "lag": 5
+          }
+        ]
+      }
+    ]
+  },
+  "weight_spec_template": {
+    "weighting": "proportional",
+    "position_score_feature": "market_cap_raw",
+    "position_score_lag": 5,
+    "max_asset_weight": 0.15,
+    "breach_weight": "{breach_weight}",
+    "breach_lag": 3,
+    "breach_price_feature": "total_return_price_raw",
+    "rebalance_frequency": "quarter_end",
+    "universe_name": "{run_name}"
+  },
+  "vectorbt_spec_template": {
+    "execution_availability": {
+      "volume_column": "candle_acc_trade_volume"
+    },
+    "price_column": "total_return_price",
+    "benchmark_price_column": "index_price",
+    "benchmark_market": "KOSPI_TR",
+    "benchmark_mode": "single_market",
+    "fees": 0.0,
+    "slippage": 0.0,
+    "prune_inactive_price_columns": true,
+    "trim_start_mode": "first_weight"
+  },
+  "grid": {
+    "breach_weight": [
+      null
+    ],
+    "denominator": [
+      "market_cap_raw",
+      "common_outstanding_mcap_raw",
+      "company_outstanding_mcap_raw"
+    ]
+  },
+  "_note_value_score_timing": "value_score is computed on each day without shift; the quantile filter reads it with lag 5 (calendar rows) so the reset uses the selection-day value, blank if blank. A feature shift counts non-missing values, so it is not used here."
+}

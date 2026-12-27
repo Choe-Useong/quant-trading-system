@@ -567,7 +567,33 @@ SPLIT_SHEETS = ("IS", "CIS")
 EQUITY_SPLIT_SHEETS = ("BS",)
 SPLIT_TOLERANCE = 1.0  # won
 NCI_LABEL = "비지배"
-OWNERS_LABEL_WORDS = "소유주|소유지분|지분|귀속|주주"
+# 소수주주 / 외부주주 are the older names of non-controlling interests (2015-2018 bulk files).
+NCI_LABEL_WORDS = f"{NCI_LABEL}|소수주주|외부주주"
+# 지배기업 alone names the owners' share in lines such as 지배기업순이익 (넷마블); 공동지배기업 (joint
+# ventures, 관계기업및공동지배기업투자손익) is another item.
+OWNERS_LABEL_WORDS = "소유주|소유지분|지분|귀속|주주|(?<!공동)지배기업"
+# Totals written under a company code, read by their label (whitespace removed) when the standard
+# code is missing: net income in the income statements and the cash flow statement (whose first line
+# is the consolidated profit), total equity, total assets and total liabilities in the balance sheet
+# (assets and liabilities only for the check assets - liabilities = total equity). A leading section
+# number is allowed; 부채와자본총계 and subtotals such as 유동자산합계 do not match (fullmatch).
+TOTAL_LABEL_SHEETS = {"net_income": ("IS", "CIS", "CF"), "equity": ("BS",), "assets": ("BS",),
+                      "liabilities": ("BS",)}
+TOTAL_LABELS = {
+    "net_income": r"(?:[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫIVX\d]+\.?)?(?:연결)?(?:당기|분기|반기|당분기|당반기)?(?:연결)?"
+                  r"순(?:이익|손익|손실)(?:\((?:손실|이익)\))?",
+    "equity": r"(?:[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX\d]+\.?)?(?:자본총계|총자본|자본합계)",
+    "assets": r"(?:[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX\d]+\.?)?자산(?:총계|합계)",
+    "liabilities": r"(?:[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX\d]+\.?)?부채(?:총계|합계)",
+}
+# One rounding unit of a statement filed in thousands of won: the most a cash flow statement's first
+# line may differ from the income statement's net income and still be read as the same number.
+TOTAL_ROUNDING_TOLERANCE = 1000.0
+# A company code whose name ends like the standard owners code (entity..._ProfitLossAttributableToOwnersOfParent)
+# is an owners line whatever its label says (_owners_from_line_sum).
+OWNERS_CODE_SUFFIX = "ProfitLossAttributableToOwnersOfParent"
+ASSETS_TAG = "ifrs-full_Assets"
+LIABILITIES_TAG = "ifrs-full_Liabilities"
 
 
 def parse_fact_items(text: str) -> dict[str, str]:
@@ -621,7 +647,7 @@ def load_annual_facts(
     facts_dir: Path, tags: set[str], reports: tuple[str, ...] = ANNUAL_REPORTS
 ) -> pd.DataFrame:
     """Rows of the given tags and reports (default FY) from every facts_<source>_<year>.parquet."""
-    columns = ["source", "stock_code", "period_end", "statement", "sheet", "tag", "label", "value", "value_3m",
+    columns = ["source", "stock_code", "report", "period_end", "statement", "sheet", "tag", "label", "value", "value_3m",
                "value_prior", "currency", "rcept_no", "bulk_stale"]
     parts = []
     for path in sorted(facts_dir.glob("facts_*_*.parquet")):
@@ -641,7 +667,7 @@ def load_annual_split_rows(
     sheets: tuple[str, ...] = SPLIT_SHEETS,
 ) -> pd.DataFrame:
     """Rows of the given reports (default FY) and sheets (default IS, CIS) that may be an owners / non-controlling split:
-    label with "지배" or a NoncontrollingInterests tag. Bulk rows and XBRL rows (labels and
+    label with "지배" (or an older NCI name, NCI_LABEL_WORDS) or a NoncontrollingInterests tag. Bulk rows and XBRL rows (labels and
     sheets from the stored linkbases), with a source column; rows marked bulk_stale are dropped.
     value_column (e.g. value_prior) is read as the value column; sheets EQUITY_SPLIT_SHEETS gives the
     balance-sheet rows for owners equity."""
@@ -655,6 +681,10 @@ def load_annual_split_rows(
             )
             # Choose the few rows first; only they are turned into text.
             keep = _contains(part["label"], "지배") | _contains(part["tag"], "Noncontrolling")
+            # Company codes named after the owners code (NAVER 2018 계속영업이익 / 중단영업손실) for
+            # _owners_from_line_sum; their labels need not say 지배.
+            keep |= _contains(part["tag"], OWNERS_CODE_SUFFIX)
+            keep |= _contains(part["label"], "소수주주") | _contains(part["label"], "외부주주")
             keep &= ~part["bulk_stale"].to_numpy(dtype=bool)
             chosen = _as_text(part.loc[keep, columns[:-1]])
             parts.append(chosen.rename(columns={value_column: "value"}).assign(source=source))
@@ -726,6 +756,156 @@ def load_annual_xbrl_rows(
     return pd.concat(parts, ignore_index=True)
 
 
+def load_total_rows(
+    facts_dir: Path, reports: tuple[str, ...] = ANNUAL_REPORTS, value_column: str = "value"
+) -> pd.DataFrame:
+    """Rows of the given reports whose label names a total (TOTAL_LABELS, in the TOTAL_LABEL_SHEETS of
+    that total), bulk and XBRL, without bulk_stale rows. value_column is read as the value column.
+    Columns: source, stock_code, period_end, statement, rcept_no, sheet, total (a TOTAL_LABELS name), value."""
+    columns = ["stock_code", "period_end", "statement", "rcept_no", "sheet", "label", value_column, "bulk_stale"]
+    out_columns = ["source", "stock_code", "period_end", "statement", "rcept_no", "sheet", "total", "value"]
+    sheets = sorted({sheet for names in TOTAL_LABEL_SHEETS.values() for sheet in names})
+    parts = []
+    for source in ("bulk", "xbrl"):
+        for path in sorted(facts_dir.glob(f"facts_{source}_*.parquet")):
+            part = pd.read_parquet(
+                path, columns=columns, filters=[("report", "in", list(reports)), ("sheet", "in", sheets)]
+            )
+            part = part[~part["bulk_stale"].to_numpy(dtype=bool)]
+            label = part["label"]
+            if isinstance(label.dtype, pd.CategoricalDtype):  # each distinct label is matched once
+                names = _label_text(pd.Series(label.cat.categories.astype(str)))
+                found = {name: np.append(names.str.fullmatch(pattern).to_numpy(dtype=bool), False)
+                         [label.cat.codes.to_numpy()] for name, pattern in TOTAL_LABELS.items()}
+            else:
+                text = _label_text(label)
+                found = {name: text.str.fullmatch(pattern).to_numpy(dtype=bool) for name, pattern in TOTAL_LABELS.items()}
+            sheet = part["sheet"].astype(str).to_numpy()
+            for name, hit in found.items():
+                chosen = part.loc[hit & np.isin(sheet, TOTAL_LABEL_SHEETS[name]), columns[:5] + [value_column]]
+                parts.append(_as_text(chosen).rename(columns={value_column: "value"}).assign(source=source, total=name))
+    if not parts:
+        return pd.DataFrame(columns=out_columns)
+    return pd.concat(parts, ignore_index=True).reindex(columns=out_columns)
+
+
+def _label_totals(
+    total_rows: pd.DataFrame | None, key: pd.DataFrame, source: np.ndarray, factor: np.ndarray, total: str
+) -> np.ndarray:
+    """Per key row: the one distinct value (unit-corrected) of total in the filing's own source, else NaN.
+    A cash flow line within TOTAL_ROUNDING_TOLERANCE of an income-statement line of the same filing is
+    dropped, so rounding (009540 2020 H1 comparative: 1,000 won) leaves one value; a larger difference
+    (109070 writes the separate net loss positive in the income statement) still leaves none."""
+    out = np.full(len(key), np.nan)
+    if total_rows is None or total_rows.empty:
+        return out
+    rows = _label_total_rows(total_rows, key, source, total)
+    if rows.empty:
+        return out
+    rows = rows.assign(value=rows["value"].to_numpy(dtype="float64") / factor[rows["_pos"].to_numpy()])
+    found = rows.groupby("_pos")["value"].agg(["nunique", "first"])
+    found = found[found["nunique"].eq(1)]
+    out[found.index.to_numpy()] = found["first"].to_numpy()
+    return out
+
+
+def _rounded_cash_flow_lines(rows: pd.DataFrame, differing_only: bool = False) -> pd.Series:
+    """Per row of rows (matched total rows with _pos and value): a cash flow line whose value is within
+    TOTAL_ROUNDING_TOLERANCE of an income-statement line of the same filing (with differing_only, and
+    not equal to it)."""
+    out = pd.Series(False, index=rows.index)
+    if "sheet" not in rows or rows.empty:
+        return out
+    cash_flow = rows["sheet"].astype(str).eq("CF")
+    pairs = rows[cash_flow].reset_index().merge(rows.loc[~cash_flow, ["_pos", "value"]], on="_pos",
+                                                suffixes=("", "_statement"))
+    difference = (pairs["value"] - pairs["value_statement"]).abs()
+    close = difference.le(TOTAL_ROUNDING_TOLERANCE)
+    if differing_only:
+        close &= difference.gt(0.0)
+    out.loc[pairs.loc[close, "index"].unique()] = True
+    return out
+
+
+def _label_total_rows(total_rows: pd.DataFrame, key: pd.DataFrame, source: np.ndarray, total: str) -> pd.DataFrame:
+    """total_rows of total matched to key positions (_pos) in each filing's own source, with values;
+    cash flow lines that only round an income-statement line of the filing are dropped."""
+    positions = key.assign(_pos=np.arange(len(key)), source=source)[np.asarray(source) != ""]
+    rows = total_rows[total_rows["total"].eq(total)].merge(
+        positions, on=["stock_code", "period_end", "statement", "rcept_no", "source"])
+    rows = rows[rows["value"].notna()]
+    return rows[~_rounded_cash_flow_lines(rows)]
+
+
+def _cash_flow_total_rounded(total_rows: pd.DataFrame | None, key: pd.DataFrame, source: np.ndarray) -> np.ndarray:
+    """Per key row: a net income cash flow line differing from the income statement was dropped as
+    rounding (diagnostic of _label_total_rows)."""
+    out = np.zeros(len(key), dtype=bool)
+    if total_rows is None or total_rows.empty:
+        return out
+    positions = key.assign(_pos=np.arange(len(key)), source=source)[np.asarray(source) != ""]
+    rows = total_rows[total_rows["total"].eq("net_income")].merge(
+        positions, on=["stock_code", "period_end", "statement", "rcept_no", "source"])
+    rows = rows[rows["value"].notna()]
+    out[rows.loc[_rounded_cash_flow_lines(rows, differing_only=True), "_pos"].to_numpy(dtype="int64")] = True
+    return out
+
+
+def _label_source(total_rows: pd.DataFrame | None, key: pd.DataFrame) -> np.ndarray:
+    """Per key row: the one source ("bulk" or "xbrl") with total rows (any TOTAL_LABELS name) of the
+    filing, else ""."""
+    out = np.full(len(key), "", dtype=object)
+    if total_rows is None or total_rows.empty:
+        return out
+    positions = key.assign(_pos=np.arange(len(key)))
+    rows = total_rows.merge(positions, on=["stock_code", "period_end", "statement", "rcept_no"])
+    found = rows.groupby("_pos")["source"].agg(["nunique", "first"])
+    found = found[found["nunique"].eq(1)]
+    out[found.index.to_numpy()] = found["first"].to_numpy()
+    return out
+
+
+def _subtraction_nci(
+    rows: pd.DataFrame, key: pd.DataFrame, source: np.ndarray, factor: np.ndarray,
+    standard: np.ndarray, standard_names_other: np.ndarray,
+) -> np.ndarray:
+    """Per key row: the one distinct non-controlling value for owners = total - NCI, else NaN.
+
+    Candidates: the standard NCI item (standard, unit-corrected; not where its own label names another
+    item, standard_names_other) and the split rows (of the filing's own source) labelled
+    non-controlling, or with a Noncontrolling tag and no label naming another item. Comprehensive income
+    lines (포괄 in the label, ComprehensiveIncome in the tag) and liability lines (부채 or 채무 in the label,
+    Liabilit in the code: 비지배지분부채 is a liability, not equity) are not candidates. Used for owners equity only: net income
+    - NCI profit differed from the filed owners value in 1.4% of filings that file all three standard
+    values (2026-12-25 holdout), total equity - NCI in 0.06%."""
+    out = np.full(len(key), np.nan)
+    standard = np.where(standard_names_other, np.nan, np.asarray(standard, dtype="float64"))
+    found = [pd.DataFrame({"_pos": np.flatnonzero(np.isfinite(standard)), "value": standard[np.isfinite(standard)]})]
+    if rows is not None and not rows.empty:
+        if "source" not in rows:
+            rows = rows.assign(source="bulk")
+        positions = key.assign(_pos=np.arange(len(key)), source=source)[np.asarray(source) != ""]
+        rows = rows.merge(positions, on=["stock_code", "period_end", "statement", "rcept_no", "source"])
+        label = _label_text(rows["label"])
+        tag = rows["tag"].astype(str)
+        nci = label.str.contains(NCI_LABEL_WORDS) | (tag.str.contains("Noncontrolling") & ~_is_other_than_nci_label(label))
+        # 019570 2022 filed 비지배지분(유동) under a current-liabilities code: the code can be the only sign.
+        nci &= (~label.str.contains("포괄|부채|채무") & ~tag.str.contains("ComprehensiveIncome|Liabilit")
+                & rows["value"].notna())
+        rows = rows[nci.to_numpy()]
+        found.append(pd.DataFrame({
+            "_pos": rows["_pos"].to_numpy(dtype="int64"),
+            "value": rows["value"].to_numpy(dtype="float64") / factor[rows["_pos"].to_numpy(dtype="int64")],
+        }))
+    found = pd.concat(found, ignore_index=True)
+    if found.empty:
+        return out
+    found = found.groupby("_pos")["value"].agg(["nunique", "first"])
+    found = found[found["nunique"].eq(1)]
+    out[found.index.to_numpy(dtype="int64")] = found["first"].to_numpy()
+    return out
+
+
 def _filing_days(frame: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
     """(earliest, latest) of a filing's two dates: the date in its rcept_no and rcept_dt. They
     differ by a day or so for a few filings; comparing earliest of the later filing with latest
@@ -747,7 +927,7 @@ def _label_text(label: pd.Series) -> pd.Series:
 
 
 def _is_nci(label: pd.Series, tag: pd.Series) -> pd.Series:
-    return _label_text(label).str.contains(NCI_LABEL) | tag.astype(str).str.contains("Noncontrolling")
+    return _label_text(label).str.contains(NCI_LABEL_WORDS) | tag.astype(str).str.contains("Noncontrolling")
 
 
 def _split_candidates(
@@ -789,7 +969,7 @@ def _is_other_than_nci_label(label: pd.Series) -> pd.Series:
     """A label that names another item: not empty and without 비지배 / 소수주주 / 외부주주 (spaces ignored;
     the older names of non-controlling interests appear on the NCI item in 2010s filings)."""
     label = _label_text(label)
-    return label.ne("") & ~label.str.contains(f"{NCI_LABEL}|소수주주|외부주주")
+    return label.ne("") & ~label.str.contains(NCI_LABEL_WORDS)
 
 
 def _tag_label_on_own_source(
@@ -879,6 +1059,61 @@ def _owners_from_calc(
     return owners
 
 
+def _owners_from_line_sum(
+    split_rows: pd.DataFrame,
+    key: pd.DataFrame,
+    source: np.ndarray,
+    factor: np.ndarray,
+    net_income: np.ndarray,
+) -> np.ndarray:
+    """Owners value or NaN per event position: the sum of the filing's owners lines when that sum plus
+    or minus its one non-controlling value equals net income within SPLIT_TOLERANCE.
+
+    Owners lines: codes named like the owners code (OWNERS_CODE_SUFFIX, any label) and owners-labelled
+    lines, each code once. NAVER 2018 split the owners' share into 계속영업이익 and 중단영업손실 under
+    such codes; 후성 2017 labelled it 계속영업당기순이익. Minus: 한미사이언스 2021 wrote its NCI loss
+    (비지배주주지분순손실) as a positive number. The sign comes from the identity, never from a label
+    (NAVER's 중단영업손실 line is a profit). Comprehensive-income lines are neither. A code with two values,
+    or a filing with more than one distinct non-controlling value, fills nothing; a line counted twice
+    under two codes breaks the identity."""
+    n = len(key)
+    owners = np.full(n, np.nan)
+    if split_rows.empty:
+        return owners
+    if "source" not in split_rows:
+        split_rows = split_rows.assign(source="bulk")
+    positions = key.assign(_pos=np.arange(n), source=source)[np.asarray(source) != ""]
+    rows = split_rows.merge(positions, on=["stock_code", "period_end", "statement", "rcept_no", "source"])
+    if rows.empty:
+        return owners
+    rows["value"] = rows["value"].to_numpy(dtype="float64") / factor[rows["_pos"].to_numpy()]
+    rows = rows[rows["value"].notna()].reset_index(drop=True)
+    label = _label_text(rows["label"])
+    tag = rows["tag"].astype(str)
+    comprehensive = label.str.contains("포괄") | tag.str.contains("ComprehensiveIncome")
+    is_nci = _is_nci(rows["label"], tag) & ~comprehensive
+    is_owner = (tag.str.endswith(OWNERS_CODE_SUFFIX) | _is_owner_label(rows["label"])) & ~comprehensive & ~is_nci
+    owner = rows.loc[is_owner, ["_pos", "tag", "value"]].drop_duplicates()
+    nci = rows.loc[is_nci, ["_pos", "value"]].drop_duplicates()
+    if owner.empty or nci.empty:
+        return owners
+    sums = owner.groupby("_pos").agg(total=("value", "sum"), lines=("tag", "size"), codes=("tag", "nunique"))
+    sums = sums[sums["lines"].eq(sums["codes"])]
+    single = nci.groupby("_pos")["value"].agg(["nunique", "first"])
+    single = single[single["nunique"].eq(1)]
+    both = sums.join(single, how="inner")
+    if both.empty:
+        return owners
+    pos = both.index.to_numpy(dtype="int64")
+    total = net_income[pos]
+    owners_sum = both["total"].to_numpy(dtype="float64")
+    nci_value = both["first"].to_numpy(dtype="float64")
+    fits = ((np.abs(owners_sum + nci_value - total) <= SPLIT_TOLERANCE)
+            | (np.abs(owners_sum - nci_value - total) <= SPLIT_TOLERANCE))
+    owners[pos[fits]] = owners_sum[fits]
+    return owners
+
+
 def _owners_from_prior_codes(
     pairs: pd.DataFrame,
     split_rows: pd.DataFrame,
@@ -934,30 +1169,254 @@ def _owners_from_prior_codes(
 
 
 def source_values(
-    key: pd.DataFrame, facts: pd.DataFrame, tags: list[str], value_column: str, source: np.ndarray | None = None
+    key: pd.DataFrame, facts: pd.DataFrame, tags: list[str], value_column: str, source: np.ndarray | None = None,
+    comparative_column: str | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray]:
     """(values per key row and tag, source per row). A filing takes all its values from one source:
     the bulk rows of the same company, period, statement and filing number (bulk rows belong to the
     final filing; bulk_stale rows are not used), else the XBRL rows of the same filing number and
-    statement. With source given, that source is used for every row."""
+    statement. With source given, that source is used for every row.
+
+    comparative_column (when source is not given): a filing whose bulk rows of the flow tags have no
+    value in that column while its XBRL rows of them have one reads XBRL instead. Some bulk files
+    leave the income statement's whole comparative column empty (000210 2024 H1: 0 of 7 rows) where
+    the XBRL of the same filing has it; balance-sheet rows keep their prior year-end, so stock tags
+    (as in attach_filing_facts: in a bulk balance sheet anywhere; XBRL rows mostly have no sheet) are
+    not looked at. One source keeps the value, three-month and comparative columns alike."""
     bulk = facts[facts["source"].eq("bulk") & ~facts["bulk_stale"].astype(bool)]
     xbrl = facts[facts["source"].eq("xbrl")]
     bulk_keys = ["stock_code", "period_end", "statement", "rcept_no"]
+    bulk_index = pd.MultiIndex.from_frame(key[bulk_keys])
+    xbrl_index = pd.MultiIndex.from_frame(key[["rcept_no", "statement"]])
     bulk_wide = bulk.pivot_table(index=bulk_keys, columns="tag", values=value_column, aggfunc="first")
     xbrl_wide = xbrl.pivot_table(index=["rcept_no", "statement"], columns="tag", values=value_column,
                                  aggfunc="first")
-    from_bulk = bulk_wide.reindex(pd.MultiIndex.from_frame(key[bulk_keys])).reindex(columns=tags)
-    from_xbrl = xbrl_wide.reindex(pd.MultiIndex.from_frame(key[["rcept_no", "statement"]])).reindex(columns=tags)
+    from_bulk = bulk_wide.reindex(bulk_index).reindex(columns=tags)
+    from_xbrl = xbrl_wide.reindex(xbrl_index).reindex(columns=tags)
     if source is None:
         has_bulk = from_bulk.notna().any(axis=1).to_numpy()
         has_xbrl = from_xbrl.notna().any(axis=1).to_numpy()
         source = np.where(has_bulk, "bulk", np.where(has_xbrl, "xbrl", ""))
+        if comparative_column is not None:
+            sheets = facts[facts["source"].eq("bulk") & facts["sheet"].ne("")]
+            stock_tags = set(sheets.loc[~sheets["sheet"].isin(FLOW_SHEETS), "tag"])
+            flow = [tag for tag in tags if tag not in stock_tags]
+
+            def has_comparative(rows: pd.DataFrame, index_columns: list[str], index: pd.MultiIndex) -> np.ndarray:
+                rows = rows[rows["tag"].isin(flow) & rows[comparative_column].notna()]
+                present = pd.Index(pd.MultiIndex.from_frame(rows[index_columns].astype(str)).unique())
+                return index.isin(present)
+
+            bulk_comparative = has_comparative(bulk, bulk_keys, bulk_index)
+            xbrl_comparative = has_comparative(xbrl, ["rcept_no", "statement"], xbrl_index)
+            source = np.where(has_bulk & ~bulk_comparative & xbrl_comparative, "xbrl", source)
     values = np.where(
         (source == "bulk")[:, None],
         from_bulk.to_numpy(dtype="float64"),
         np.where((source == "xbrl")[:, None], from_xbrl.to_numpy(dtype="float64"), np.nan),
     )
     return pd.DataFrame(values, columns=tags), source
+
+
+# [첨부정정] and [첨부추가] re-file attached documents, not the financial-statement XBRL, so the facts
+# table has no rows under their receipt number (DATA-047).
+ATTACHMENT_FILING_PREFIX = "[첨부"
+SUBSTITUTE_MIN_TOTALS = 2  # totals compared before an earlier version's facts are used
+
+
+def attachment_fact_receipts(
+    key: pd.DataFrame, reference: np.ndarray, facts: pd.DataFrame, versions: pd.DataFrame
+) -> tuple[np.ndarray, dict[str, int]]:
+    """Receipt number to read each key row's facts from (DATA-047).
+
+    A filing whose report name starts with ATTACHMENT_FILING_PREFIX and that has no fact rows of its
+    own reads the latest earlier version of the same company and period that has fact rows, if that
+    version's UNIT_CHECK_TAGS totals (divided by its unit factor) equal reference (the filing's own
+    values) wherever both exist, with at least SUBSTITUTE_MIN_TOTALS compared. The earlier version was
+    published first, so its values were known when the attachment filing appeared. Every other row
+    keeps its own number.
+
+    key: stock_code, period_end, statement, rcept_no (as for attach_filing_facts). versions:
+    corp_code, period_ym, rcept_no, report_nm, version (dart_xbrl.annual_filing_versions or
+    quarter_filing_versions, or both concatenated)."""
+    receipts = key["rcept_no"].astype(str).to_numpy(dtype=object).copy()
+    versions = versions[["corp_code", "period_ym", "rcept_no", "report_nm", "version"]].astype(
+        {"rcept_no": str, "report_nm": str})
+    # Version numbers are counted per report kind; a period can have both an annual and a half-year
+    # report (a company that changed its fiscal year), so the kind is part of the match.
+    versions["_kind"] = versions["report_nm"].str.extract(r"(사업|반기|분기)보고서", expand=False).fillna("")
+    attachment = versions[versions["report_nm"].str.startswith(ATTACHMENT_FILING_PREFIX)]
+    stats = {"attachment_rows": 0, "without_facts": 0, "read_from_earlier_version": 0, "totals_differ": 0}
+    rows = np.flatnonzero(pd.Series(receipts).isin(set(attachment["rcept_no"])).to_numpy())
+    stats["attachment_rows"] = len(rows)
+    if not len(rows):
+        return receipts, stats
+    tags = list(UNIT_CHECK_TAGS.values())
+    facts = facts[facts["tag"].isin(tags)]
+    _, own_source = source_values(key.iloc[rows].reset_index(drop=True), facts, tags, "value")
+    rows = rows[own_source == ""]
+    stats["without_facts"] = len(rows)
+    earlier = attachment.merge(versions, on=["corp_code", "period_ym", "_kind"], suffixes=("", "_earlier"))
+    earlier = earlier[earlier["version_earlier"] < earlier["version"]].sort_values(
+        ["rcept_no", "version_earlier"], ascending=[True, False], kind="mergesort")
+    earlier["rank"] = earlier.groupby("rcept_no").cumcount()
+    facts = facts[facts["rcept_no"].astype(str).isin(set(earlier["rcept_no_earlier"]))]
+    reference = np.asarray(reference, dtype="float64")
+    differ = np.zeros(len(receipts), dtype=bool)
+    for rank in range(int(earlier["rank"].max()) + 1 if len(earlier) else 0):
+        if not len(rows):
+            break
+        candidate = earlier[earlier["rank"].eq(rank)].set_index("rcept_no")["rcept_no_earlier"]
+        trial = pd.Series(receipts[rows]).map(candidate)
+        tried = rows[trial.notna().to_numpy()]
+        if not len(tried):
+            break
+        trial_key = key.iloc[tried].reset_index(drop=True).assign(rcept_no=trial.dropna().to_numpy())
+        values, source = source_values(trial_key, facts, tags, "value")
+        observed = values[tags].to_numpy(dtype="float64")
+        observed = observed / unit_scale_factors(observed, reference[tried])[:, None]
+        both = np.isfinite(observed) & np.isfinite(reference[tried])
+        same = np.abs(observed - reference[tried]) <= SPLIT_TOLERANCE
+        match = (source != "") & (both.sum(axis=1) >= SUBSTITUTE_MIN_TOTALS) & (same | ~both).all(axis=1)
+        differ[tried[(source != "") & ~match]] = True
+        receipts[tried[match]] = trial_key["rcept_no"].to_numpy()[match]
+        # Only the latest earlier version with fact rows is compared; a mismatch leaves the row as it was.
+        rows = np.setdiff1d(rows, tried[source != ""])
+    stats["read_from_earlier_version"] = int(np.sum(receipts != key["rcept_no"].astype(str).to_numpy(dtype=object)))
+    stats["totals_differ"] = int(differ.sum())
+    return receipts, stats
+
+# DATA-049: owners / NCI net income codes holding each other's value. Orientation per filing:
+ORIENT_AS_FILED, ORIENT_SWAPPED, ORIENT_CODES, ORIENT_UNKNOWN = 0, 1, 2, 3
+
+
+def _clearly_closer(a: np.ndarray, b: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """+1 where a is clearly closer to target (under half b's distance), -1 where b is, else 0."""
+    da, db = np.abs(a - target), np.abs(b - target)
+    return np.where(da < db / 2, 1, np.where(db < da / 2, -1, 0))
+
+
+def _owners_code_orientation(
+    facts: pd.DataFrame, key: pd.DataFrame, source: np.ndarray, factor: np.ndarray, column: pd.DataFrame
+) -> tuple[np.ndarray, dict[str, object]]:
+    """How to read each filing's owners and NCI net income codes (DATA-049), from evidence filed by then.
+
+    ORIENT_SWAPPED (the NCI code holds the owners' share, and the owners code the NCI share):
+    1. the NCI equity item is 0 at the period end and the prior period end (present, not missing), and
+       in the column being attached (column: its unit-corrected values) the owners code is 0 and the
+       NCI code equals net income; or
+    2. one code's label names the other share (owners code labelled 비지배 etc., or NCI code labelled
+       as the owners' share), and two pieces of evidence both clearly favour reading by label: the
+       filing's NCI equity / total equity, and the NCI profit / net income of the company's latest
+       earlier annual report (same statement, filed earlier, no such label conflict, owners + NCI =
+       net income). "Clearly": the NCI share of profit under one reading is under half the other
+       reading's distance to the evidence (_clearly_closer).
+    ORIENT_CODES: a label conflict where both pieces favour the codes, or NCI equity 0 at both ends
+    with the NCI code 0 and the owners code equal to net income (in column). ORIENT_UNKNOWN: any other
+    label conflict (owners net income stays missing; no other owners rule may fill it). The label
+    evidence is read from the "value" column whatever column is being attached, so the comparative call
+    reads a label conflict the same way. Equal NCI / owners ratios cannot tell the readings apart."""
+    n = len(key)
+    out = np.full(n, ORIENT_AS_FILED)
+    stats: dict[str, object] = {"label_conflicts": 0, "swapped": 0, "codes_kept": 0, "unknown": 0, "examples": []}
+    tags = [OWNERS_NET_INCOME_TAG, NCI_PROFIT_TAG, NET_INCOME_TAG, NCI_EQUITY_TAG, EQUITY_TAG]
+    tags = [tag for tag in tags if tag in set(facts["tag"])]
+    if OWNERS_NET_INCOME_TAG not in tags or NCI_PROFIT_TAG not in tags or not n:
+        return out, stats
+    now, _ = source_values(key, facts[facts["tag"].isin(tags)], tags, "value", source)
+    now = now.reindex(columns=[OWNERS_NET_INCOME_TAG, NCI_PROFIT_TAG, NET_INCOME_TAG, NCI_EQUITY_TAG, EQUITY_TAG])
+    now = now.div(factor, axis=0)
+    if "value_prior" in facts.columns and NCI_EQUITY_TAG in tags:
+        prior_nci, _ = source_values(key, facts[facts["tag"].eq(NCI_EQUITY_TAG)], [NCI_EQUITY_TAG], "value_prior", source)
+        prior_nci = prior_nci[NCI_EQUITY_TAG].to_numpy(dtype="float64") / factor
+    else:
+        prior_nci = np.full(n, np.nan)
+    owners, nci, income = (now[tag].to_numpy(dtype="float64") for tag in (OWNERS_NET_INCOME_TAG, NCI_PROFIT_TAG, NET_INCOME_TAG))
+    nci_equity, equity = now[NCI_EQUITY_TAG].to_numpy(dtype="float64"), now[EQUITY_TAG].to_numpy(dtype="float64")
+    zero_nci = (nci_equity == 0.0) & (prior_nci == 0.0)
+    near = lambda a, b: np.abs(a - b) <= SPLIT_TOLERANCE  # noqa: E731
+    c_owners, c_nci, c_income = (column[tag].to_numpy(dtype="float64")
+                                 for tag in (OWNERS_NET_INCOME_TAG, NCI_PROFIT_TAG, NET_INCOME_TAG))
+    swapped_zero = zero_nci & near(c_owners, 0.0) & near(c_nci, c_income) & ~near(c_income, 0.0)
+    codes_zero = zero_nci & near(c_nci, 0.0) & near(c_owners, c_income) & ~near(c_income, 0.0)
+    nci_named = lambda label: _label_text(label).str.contains(NCI_LABEL_WORDS)  # noqa: E731
+    conflict = (_tag_label_on_own_source(facts, key, source, OWNERS_NET_INCOME_TAG, nci_named)
+                | _tag_label_on_own_source(facts, key, source, NCI_PROFIT_TAG, _is_owner_label))
+    out[swapped_zero] = ORIENT_SWAPPED
+    rest = np.flatnonzero(conflict & ~swapped_zero)
+    out[rest[codes_zero[rest]]] = ORIENT_CODES
+    rest = rest[~codes_zero[rest]]
+    if len(rest):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            code_share, label_share = nci / income, owners / income
+            by_equity = _clearly_closer(label_share, code_share, nci_equity / equity)
+        earlier = _earlier_nci_share(facts, key.iloc[rest], nci_named)
+        by_history = _clearly_closer(label_share[rest], code_share[rest], earlier)
+        by_equity = by_equity[rest]
+        out[rest] = np.where((by_equity == 1) & (by_history == 1), ORIENT_SWAPPED,
+                             np.where((by_equity == -1) & (by_history == -1), ORIENT_CODES, ORIENT_UNKNOWN))
+    stats["label_conflicts"] = int(conflict.sum())
+    for name, code in (("swapped", ORIENT_SWAPPED), ("codes_kept", ORIENT_CODES), ("unknown", ORIENT_UNKNOWN)):
+        stats[name] = int((out == code).sum())
+    stats["examples"] = (key.loc[out != ORIENT_AS_FILED, ["stock_code", "period_end", "statement", "rcept_no"]]
+                         .assign(orientation=out[out != ORIENT_AS_FILED]).head(20).to_dict("records"))
+    return out, stats
+
+
+def _earlier_nci_share(facts: pd.DataFrame, key: pd.DataFrame, nci_named) -> np.ndarray:
+    """Per key row: NCI profit / net income of the company's latest annual report (report FY) of the
+    same statement filed before the key filing, whose owners and NCI codes carry no conflicting label
+    and add up to net income (1 won); NaN if none or if facts has no report column."""
+    out = np.full(len(key), np.nan)
+    if "report" not in facts.columns:
+        return out
+    tags = [OWNERS_NET_INCOME_TAG, NCI_PROFIT_TAG, NET_INCOME_TAG]
+    rows = facts[facts["tag"].isin(tags) & facts["report"].astype(str).eq("FY")
+                 & facts["stock_code"].astype(str).isin(set(key["stock_code"].astype(str)))]
+    rows = rows[~(rows["source"].eq("bulk") & rows["bulk_stale"].astype(bool))]
+    if rows.empty:
+        return out
+    rows = rows.assign(stock_code=rows["stock_code"].astype(str), statement=rows["statement"].astype(str),
+                       rcept_no=rows["rcept_no"].astype(str), label=rows["label"].fillna("").astype(str))
+    bad = ((rows["tag"].eq(OWNERS_NET_INCOME_TAG) & nci_named(rows["label"]))
+           | (rows["tag"].eq(NCI_PROFIT_TAG) & _is_owner_label(rows["label"])))
+    group = ["stock_code", "statement", "rcept_no", "source"]
+    bad_filings = set(map(tuple, rows.loc[bad, group].drop_duplicates().to_numpy()))
+    wide = rows.pivot_table(index=group, columns="tag", values="value", aggfunc="first").reindex(columns=tags).reset_index()
+    wide = wide[[tuple(row) not in bad_filings for row in wide[group].to_numpy()]]
+    total = wide[NET_INCOME_TAG]
+    wide = wide[(np.abs(wide[OWNERS_NET_INCOME_TAG] + wide[NCI_PROFIT_TAG] - total) <= SPLIT_TOLERANCE)
+                & total.notna() & total.ne(0.0)]
+    # A filing read from bulk and XBRL counts once (bulk first, as source_values).
+    wide = wide.sort_values("source").drop_duplicates(["stock_code", "statement", "rcept_no"])
+    filed, _ = _filing_days(wide)
+    wide = wide.assign(_day=filed.to_numpy(), _share=(wide[NCI_PROFIT_TAG] / wide[NET_INCOME_TAG]).to_numpy())
+    wide = wide[wide["_day"].notna()]
+    own_day, _ = _filing_days(key)
+    for i, (code, statement, day) in enumerate(zip(key["stock_code"].astype(str), key["statement"].astype(str),
+                                                    own_day.to_numpy(), strict=True)):
+        if pd.isna(day):
+            continue
+        before = wide[wide["stock_code"].eq(code) & wide["statement"].eq(statement) & (wide["_day"] < day)]
+        if len(before):
+            out[i] = before.sort_values(["_day", "rcept_no"])["_share"].iloc[-1]
+    return out
+
+
+def apply_owners_orientation(frame: pd.DataFrame, orientation: np.ndarray) -> pd.DataFrame:
+    """frame (one row per filing, tag columns) with the owners and NCI net income codes read as
+    _owners_code_orientation decided: swapped where ORIENT_SWAPPED, owners missing where ORIENT_UNKNOWN."""
+    if OWNERS_NET_INCOME_TAG not in frame.columns:
+        return frame
+    frame = frame.copy()
+    swap = np.asarray(orientation) == ORIENT_SWAPPED
+    owners = frame[OWNERS_NET_INCOME_TAG].to_numpy(dtype="float64").copy()
+    nci = frame[NCI_PROFIT_TAG].to_numpy(dtype="float64") if NCI_PROFIT_TAG in frame.columns else np.full(len(frame), np.nan)
+    frame.loc[swap, OWNERS_NET_INCOME_TAG] = nci[swap]
+    if NCI_PROFIT_TAG in frame.columns:
+        frame.loc[swap, NCI_PROFIT_TAG] = owners[swap]
+    frame.loc[np.asarray(orientation) == ORIENT_UNKNOWN, OWNERS_NET_INCOME_TAG] = np.nan
+    return frame
 
 
 def attach_filing_facts(
@@ -975,6 +1434,8 @@ def attach_filing_facts(
     source: np.ndarray | None = None,
     factor: np.ndarray | None = None,
     equity_split_rows: pd.DataFrame | None = None,
+    total_rows: pd.DataFrame | None = None,
+    comparative_column: str | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object], dict[str, object]]:
     """Fact values (facts column value_column) of each filing in key, one row per key row, columns = tags.
 
@@ -984,7 +1445,12 @@ def attach_filing_facts(
 
     key: stock_code, period_end (YYYYMMDD), statement, rcept_no. reference: the filings' already
     unit-corrected values of the UNIT_CHECK_TAGS items (columns in UNIT_CHECK_TAGS order). Rules
-    as in attach_annual_facts. Returns (values, diagnostics, {"source", "factor", "flow_tags"}).
+    as in attach_annual_facts; total_rows (load_total_rows, same value column) gives the totals written
+    under company codes. Returns (values, diagnostics, {"source", "factor", "flow_tags",
+    "owners_orientation"}); owners_orientation (_owners_code_orientation) is for other columns of the
+    same filings read without these rules (the quarterly three-month values). comparative_column: a
+    filing whose bulk rows have no comparative (that column) while its XBRL rows do reads XBRL
+    (source_values); pass it when a later call reads the comparative with the returned source.
     """
     key = key.reset_index(drop=True)
     owners_requested = OWNERS_NET_INCOME_TAG in items.values()
@@ -992,14 +1458,42 @@ def attach_filing_facts(
     facts = facts[facts["tag"].isin(tags)]
     stale = facts[facts["source"].eq("bulk") & facts["bulk_stale"].astype(bool)]
     bulk_keys = ["stock_code", "period_end", "statement", "rcept_no"]
-    values, source = source_values(key, facts, tags, value_column, source)
+    source_given = source is not None
+    # comparative_column: see source_values (only when source is not given).
+    values, source = source_values(key, facts, tags, value_column, source, comparative_column=comparative_column)
+    # A filing with no standard-code value at all (004990 2017 Q1/H1 wrote every total and the owners
+    # split under company codes) has no source; the one source of its labelled totals is used, so the
+    # owners rules can check those lines. Its unit factor compares the labelled totals instead.
+    source_from_label = np.zeros(len(key), dtype=bool)
+    if not source_given and total_rows is not None:
+        fallback = _label_source(total_rows, key)
+        source_from_label = (np.asarray(source) == "") & (fallback != "")
+        if source_from_label.any():
+            source = np.where(source_from_label, fallback, source)
+            values, source = source_values(key, facts, tags, value_column, source)
 
     reference = np.asarray(reference, dtype="float64")
     if factor is None:
-        observed = values[list(UNIT_CHECK_TAGS.values())].to_numpy(dtype="float64")
+        observed = values[list(UNIT_CHECK_TAGS.values())].to_numpy(dtype="float64").copy()
+        if source_from_label.any():
+            ones = np.ones(len(key))
+            for column, total in (("fundamental_total_assets", "assets"), ("fundamental_total_liabilities", "liabilities"),
+                                  ("fundamental_total_equity", "equity"), ("fundamental_net_income", "net_income")):
+                at = list(UNIT_CHECK_TAGS).index(column)
+                labelled = _label_totals(total_rows, key, source, ones, total)
+                observed[source_from_label, at] = labelled[source_from_label]
         factor = unit_scale_factors(observed, reference)
     values = values.div(factor, axis=0)
     values.loc[np.asarray(foreign, dtype=bool)] = np.nan
+    orientation, orientation_stats = np.full(len(values), ORIENT_AS_FILED), None
+    if owners_requested:
+        # DATA-049: before any rule reads them, so the NCI evidence of every rule sees the corrected codes.
+        orientation, orientation_stats = _owners_code_orientation(facts, key, source, factor, values)
+        swap = orientation == ORIENT_SWAPPED
+        owners_filed = values[OWNERS_NET_INCOME_TAG].to_numpy(dtype="float64").copy()
+        values.loc[swap, OWNERS_NET_INCOME_TAG] = values.loc[swap, NCI_PROFIT_TAG].to_numpy()
+        values.loc[swap, NCI_PROFIT_TAG] = owners_filed[swap]
+        values.loc[orientation == ORIENT_UNKNOWN, OWNERS_NET_INCOME_TAG] = np.nan
     equity_requested = OWNERS_EQUITY_TAG in items.values()
     if equity_requested:
         # Read before flow masking and before the owners net income rules fill anything.
@@ -1022,12 +1516,21 @@ def attach_filing_facts(
     filled_by_split = np.zeros(len(values), dtype=bool)
     filled_by_prior = np.zeros(len(values), dtype=bool)
     filled_by_calc = np.zeros(len(values), dtype=bool)
+    filled_by_line_sum = np.zeros(len(values), dtype=bool)
     blocked_by_label = np.zeros(len(values), dtype=bool)
+    income_from_label = np.zeros(len(values), dtype=bool)
     if owners_requested:
         # Net income is a flow item, so it is already missing where mask or foreign applies;
         # blank it explicitly so no owners rule can fill those filings.
         net_income = values[NET_INCOME_TAG].to_numpy(dtype="float64").copy()
-        net_income[mask | np.asarray(foreign, dtype=bool)] = np.nan
+        blocked = mask | np.asarray(foreign, dtype=bool)
+        # Without the standard code, a net income line under a company code is the total the owners
+        # rules check against (it is not an output item).
+        label_income = _label_totals(total_rows, key, source, factor, "net_income")
+        income_from_label = np.isnan(net_income) & ~np.isnan(label_income) & ~blocked
+        net_income[income_from_label] = label_income[income_from_label]
+        cash_flow_differs = _cash_flow_total_rounded(total_rows, key, source) & income_from_label
+        net_income[blocked] = np.nan
         split_rows = split_rows if split_rows is not None else pd.DataFrame()
         split_owners, labelled_nci, split_pairs = _owners_from_split(split_rows, key, source, factor, net_income)
         filled_by_split = values[OWNERS_NET_INCOME_TAG].isna().to_numpy() & ~np.isnan(split_owners)
@@ -1050,12 +1553,19 @@ def attach_filing_facts(
         candidates = owners.isna().to_numpy() & ~np.isnan(net_income)
         blocked_by_label = candidates & ~separate & nci_absent & labelled_nci
         filled_by_rule = candidates & (separate | (nci_absent & ~labelled_nci))
-        values.loc[filled_by_rule, OWNERS_NET_INCOME_TAG] = values.loc[filled_by_rule, NET_INCOME_TAG]
+        values.loc[filled_by_rule, OWNERS_NET_INCOME_TAG] = net_income[filled_by_rule]
+        # Last, so it only fills filings every rule above left missing.
+        line_sum_owners = _owners_from_line_sum(split_rows, key, source, factor, net_income)
+        filled_by_line_sum = values[OWNERS_NET_INCOME_TAG].isna().to_numpy() & ~np.isnan(line_sum_owners)
+        values.loc[filled_by_line_sum, OWNERS_NET_INCOME_TAG] = line_sum_owners[filled_by_line_sum]
+        values.loc[orientation == ORIENT_UNKNOWN, OWNERS_NET_INCOME_TAG] = np.nan  # no rule fills these
 
     equity_by_split = np.zeros(len(values), dtype=bool)
     equity_rejected = np.zeros(len(values), dtype=bool)
     equity_by_rule = np.zeros(len(values), dtype=bool)
     equity_blocked = np.zeros(len(values), dtype=bool)
+    equity_from_label = np.zeros(len(values), dtype=bool)
+    equity_by_subtraction = np.zeros(len(values), dtype=bool)
     if equity_requested:
         # (1) an owners-labelled balance-sheet row plus a non-controlling row equal total equity;
         # (2) no sign of non-controlling interests -> total equity. Signs: the NCI equity item, a non-zero
@@ -1063,6 +1573,29 @@ def attach_filing_facts(
         # equity, or an income statement with non-zero NCI profit / comprehensive income or owners net
         # income different from net income.
         total_equity = values[EQUITY_TAG].to_numpy(dtype="float64").copy()
+        # Total assets - total liabilities, the check on a total equity line under a company code and
+        # on the subtraction below. Without the standard codes the 자산총계 / 부채총계 lines under company
+        # codes are used (롯데지주 2016-2017, 한샘, 롯데렌탈 wrote them only so); they only enter this check.
+        assets = values[ASSETS_TAG].to_numpy(dtype="float64").copy()
+        liabilities = values[LIABILITIES_TAG].to_numpy(dtype="float64").copy()
+        # Label totals are read from total_rows, not values, so the foreign-currency rows are removed
+        # here as they were from values (DATA-029; 두산밥캣 reports in USD from 2024 Q2).
+        is_foreign = np.asarray(foreign, dtype=bool)
+        label_assets = _label_totals(total_rows, key, source, factor, "assets")
+        label_liabilities = _label_totals(total_rows, key, source, factor, "liabilities")
+        label_assets[is_foreign] = np.nan
+        label_liabilities[is_foreign] = np.nan
+        assets_from_label = np.isnan(assets) & ~np.isnan(label_assets)
+        liabilities_from_label = np.isnan(liabilities) & ~np.isnan(label_liabilities)
+        assets[assets_from_label] = label_assets[assets_from_label]
+        liabilities[liabilities_from_label] = label_liabilities[liabilities_from_label]
+        balances = np.abs(assets - liabilities - total_equity) <= SPLIT_TOLERANCE
+        label_equity = _label_totals(total_rows, key, source, factor, "equity")
+        label_equity[is_foreign] = np.nan
+        equity_from_label = (np.isnan(total_equity) & ~np.isnan(label_equity)
+                             & (np.abs(assets - liabilities - label_equity) <= SPLIT_TOLERANCE))
+        total_equity[equity_from_label] = label_equity[equity_from_label]
+        balances |= equity_from_label
         rows = equity_split_rows if equity_split_rows is not None else pd.DataFrame()
         # DATA-033: a filed owners value is dropped when it fails owners (+ NCI) = total equity and
         # the tag's own label is not the owners' share (companies put the tag on capital stock etc.).
@@ -1096,13 +1629,24 @@ def attach_filing_facts(
         other_signs = labelled_nci_equity | owner_differs | income_shows_nci
         equity_blocked = candidates & ~separate & no_nci_equity & other_signs
         equity_by_rule = candidates & (separate | (no_nci_equity & ~other_signs))
-        values.loc[equity_by_rule, OWNERS_EQUITY_TAG] = values.loc[equity_by_rule, EQUITY_TAG]
+        values.loc[equity_by_rule, OWNERS_EQUITY_TAG] = total_equity[equity_by_rule]
+        # Last: owners = total equity - NCI (IAS 1 presents equity as exactly these two), with total
+        # equity = assets - liabilities and one non-controlling value (filed owners values that failed
+        # the identities above were dropped, so their filings are filled here too).
+        nci_value = _subtraction_nci(rows, key, source, factor, nci_equity, nci_elsewhere)
+        # NCI 0 makes the subtraction total equity, which rule 2 refuses when other NCI signs exist.
+        equity_by_subtraction = (values[OWNERS_EQUITY_TAG].isna().to_numpy() & ~np.isnan(total_equity)
+                                 & balances & ~np.isnan(nci_value) & ~separate & ~((nci_value == 0.0) & other_signs))
+        values.loc[equity_by_subtraction, OWNERS_EQUITY_TAG] = (total_equity - nci_value)[equity_by_subtraction]
 
     stale_keys = set(map(tuple, stale[bulk_keys].drop_duplicates().to_numpy()))
     stale_events = int(sum(tuple(row) in stale_keys for row in key[bulk_keys].to_numpy()))
     diagnostics: dict[str, object] = {
         "events": len(key),
         "events_by_source": {name or "none": int((source == name).sum()) for name in ("bulk", "xbrl", "")},
+        "events_source_from_label_totals": int(source_from_label.sum()),
+        "events_source_from_label_totals_examples": key.loc[source_from_label, ["stock_code", "period_end", "rcept_no"]]
+        .head(20).to_dict("records"),
         "events_with_stale_bulk_only": stale_events,
         "unit_scaled_events": int((factor != 1.0).sum()),
         "unit_scaled_examples": key.loc[factor != 1.0, ["stock_code", "period_end", "rcept_no"]]
@@ -1121,6 +1665,14 @@ def attach_filing_facts(
         diagnostics["owners_net_income_filled_prior_code"] = int(filled_by_prior.sum())
         diagnostics["owners_net_income_filled_no_nci"] = int(filled_by_rule.sum())
         diagnostics["owners_net_income_no_nci_blocked_by_label"] = int(blocked_by_label.sum())
+        diagnostics["owners_net_income_filled_line_sum"] = int(filled_by_line_sum.sum())
+        diagnostics["owners_net_income_filled_line_sum_examples"] = (
+            key.loc[filled_by_line_sum, ["stock_code", "period_end", "statement", "rcept_no"]].head(20).to_dict("records"))
+        diagnostics["owners_net_income_total_from_label"] = int(income_from_label.sum())
+        diagnostics["owners_net_income_total_cash_flow_differs"] = int(cash_flow_differs.sum())
+        diagnostics["owners_net_income_total_cash_flow_differs_examples"] = (
+            key.loc[cash_flow_differs, ["stock_code", "period_end", "statement", "rcept_no"]].head(20).to_dict("records"))
+        diagnostics["owners_net_income_code_orientation"] = orientation_stats
     if equity_requested:
         diagnostics["owners_equity_filed_rejected"] = int(equity_rejected.sum())
         diagnostics["owners_equity_filed_rejected_examples"] = (
@@ -1128,7 +1680,16 @@ def attach_filing_facts(
         diagnostics["owners_equity_filled_split"] = int(equity_by_split.sum())
         diagnostics["owners_equity_filled_no_nci"] = int(equity_by_rule.sum())
         diagnostics["owners_equity_no_nci_blocked"] = int(equity_blocked.sum())
-    return values, diagnostics, {"source": source, "factor": factor, "flow_tags": flow_tags}
+        diagnostics["owners_equity_total_from_label"] = int(equity_from_label.sum())
+        balance_from_label = (assets_from_label | liabilities_from_label) & (equity_from_label | equity_by_subtraction)
+        diagnostics["owners_equity_balance_from_label"] = int(balance_from_label.sum())
+        diagnostics["owners_equity_balance_from_label_examples"] = (
+            key.loc[balance_from_label, ["stock_code", "period_end", "statement", "rcept_no"]].head(20).to_dict("records"))
+        diagnostics["owners_equity_filled_subtraction"] = int(equity_by_subtraction.sum())
+        diagnostics["owners_equity_filled_subtraction_examples"] = (
+            key.loc[equity_by_subtraction, ["stock_code", "period_end", "statement", "rcept_no"]].head(20).to_dict("records"))
+    return values, diagnostics, {"source": source, "factor": factor, "flow_tags": flow_tags,
+                                 "owners_orientation": orientation}
 
 
 
@@ -1143,6 +1704,8 @@ def attach_annual_facts(
     prior_xbrl_rows: pd.DataFrame | None = None,
     calc_pairs: pd.DataFrame | None = None,
     equity_split_rows: pd.DataFrame | None = None,
+    filing_versions: pd.DataFrame | None = None,
+    total_rows: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
     """Fact item values for each annual filing event (one row per events row, same index).
 
@@ -1171,6 +1734,13 @@ def attach_annual_facts(
       4. else a filing with no non-controlling interests (separate statement used, or no NCI
          profit and NCI equity item or both zero, and no non-zero row labelled non-controlling)
          takes its net income (NET_INCOME_TAG).
+      5. else the sum of the filing's owners lines (codes named like the owners code, or owners labels)
+         when it plus or minus the one non-controlling value equals net income (_owners_from_line_sum).
+      Without NET_INCOME_TAG, steps 1-5 use the one distinct net income line of total_rows
+      (load_total_rows: a 당기/분기/반기순이익 label in IS, CIS or CF). Net income - NCI profit is not
+      used (see _subtraction_nci).
+    - owners / NCI net income codes holding each other's value (DATA-049) are read the other way round,
+      or left missing when the evidence filed by then does not decide (_owners_code_orientation).
     - owners equity (OWNERS_EQUITY_TAG): a filed value that fails owners = total equity, owners +
       NCI equity item = total equity and owners + a non-controlling balance-sheet row = total equity
       (1 won), and whose tag has no owners label in the filing's source (DATA-033), counts as missing.
@@ -1184,8 +1754,18 @@ def attach_annual_facts(
       balance-sheet row, no owners-labelled balance-sheet row different from total equity, NCI profit
       and NCI comprehensive income missing or zero, and owners net income missing or equal to net
       income (present owners net income with missing net income blocks; EQUITY_NCI_EVIDENCE_TAGS,
-      read before flow masking).
+      read before flow masking); 3. else owners = total equity - NCI, when the consolidated filing has
+      total assets - total liabilities = total equity (1 won) and one distinct non-controlling value
+      (_subtraction_nci: the NCI equity item under the label rule above, or balance-sheet rows labelled
+      non-controlling; no liability line such as 비지배지분부채). An NCI value of 0 with other signs of
+      non-controlling interests (rule 2) fills nothing. Without EQUITY_TAG, a 자본총계 line of total_rows equal
+      to assets - liabilities is total equity for these rules; without the standard assets / liabilities
+      codes, their 자산총계 / 부채총계 lines of total_rows enter that check (not foreign-currency filings).
+    Non-controlling labels include the older names 소수주주 and 외부주주 (NCI_LABEL_WORDS).
     Zero stays zero; no other fallback is applied.
+    - filing_versions (dart_xbrl.annual_filing_versions): an attachment filing ([첨부정정], [첨부추가])
+      without fact rows reads an earlier version's facts when the totals match
+      (attachment_fact_receipts, DATA-047).
     """
     events = events.reset_index(names="_event_index")
     key = pd.DataFrame(
@@ -1196,9 +1776,14 @@ def attach_annual_facts(
             "rcept_no": events["rcept_no"].fillna("").astype(str).to_numpy(),
         }
     )
+    reference = events[list(UNIT_CHECK_TAGS)].to_numpy(dtype="float64")
+    attachment_stats = None
+    if filing_versions is not None:
+        receipts, attachment_stats = attachment_fact_receipts(key, reference, facts, filing_versions)
+        key["rcept_no"] = receipts
     values, diagnostics, _ = attach_filing_facts(
         key,
-        events[list(UNIT_CHECK_TAGS)].to_numpy(dtype="float64"),
+        reference,
         facts,
         items,
         flow_mask=flow_mask,
@@ -1207,11 +1792,14 @@ def attach_annual_facts(
         prior_xbrl_rows=prior_xbrl_rows,
         calc_pairs=calc_pairs,
         equity_split_rows=equity_split_rows,
+        total_rows=total_rows,
     )
     out = pd.DataFrame(
         {f"{FACT_COLUMN_PREFIX}{name}": values[tag].to_numpy() for name, tag in items.items()},
         index=events["_event_index"].to_numpy(),
     )
+    if attachment_stats is not None:
+        diagnostics["attachment_filings"] = attachment_stats
     return out, diagnostics
 
 

@@ -20,6 +20,12 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from lib.backtest_engine_v2 import read_backtest_curve, resolve_backtest_artifact
+from lib.holdout_guard import refuse_holdout_rows
+from lib.performance_v2 import anchor_initial_cash
+
+DAILY_BLOCK = 28  # mean block length in days when --strategy is used with --block-size auto
+MIN_BLOCKS = 10  # fewer blocks make luck look much smaller than it is
+FEW_BLOCKS = 30
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -32,7 +38,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--backtest-dir",
         action="append",
-        required=True,
         help=(
             "Candidate backtest directory containing equity_curve/benchmark_curve in CSV or Parquet, "
             "and summary.csv. Repeat for multiple candidates."
@@ -41,13 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bootstrap-reps",
         type=int,
-        default=1000,
-        help="Number of stationary bootstrap replications per candidate",
+        help="Number of stationary bootstrap replications (default 1000; 5000 with --strategy)",
     )
     parser.add_argument(
         "--block-size",
         default="auto",
-        help="Positive integer or 'auto' to use the median optimal stationary block length",
+        help="Positive integer or 'auto' to use the median optimal stationary block length (28 days with --strategy)",
     )
     parser.add_argument("--random-seed", type=int, default=42, help="Random seed")
     parser.add_argument("--start-date", help="Optional inclusive analysis start date")
@@ -67,6 +71,22 @@ def build_parser() -> argparse.ArgumentParser:
             "all candidates must then belong to the same grid."
         ),
     )
+    daily = parser.add_argument_group(
+        "one strategy on daily returns",
+        "Use --strategy instead of --backtest-dir, with --compare-to, --trials or both. A SOURCE is a backtest "
+        "directory or a CSV/Parquet table of daily returns; pick one column with path#column.",
+    )
+    daily.add_argument("--strategy", metavar="SOURCE", help="The strategy to check")
+    daily.add_argument("--compare-to", metavar="SOURCE",
+                       help="Another strategy: differences and how much of them can be chance")
+    daily.add_argument("--trials", metavar="SOURCE", action="append",
+                       help="Everything tried before the strategy was chosen (all columns of a table, or a backtest "
+                            "directory). Repeatable. Adds the Sharpe left after the luck of the best of them")
+    daily.add_argument("--days-per-year", type=int,
+                       help="Default: 365 when the returns include weekends, otherwise 252")
+    daily.add_argument("--not-binance-alts", action="store_true",
+                       help="The returns do not come from Binance altcoin futures, so the closed holdout period of "
+                            "notes/holdout_registry.csv does not apply")
     return parser
 
 
@@ -303,6 +323,241 @@ def compute_bootstrap_uncertainty(
     }
 
 
+def _daily_index(index: pd.Index, label: str) -> pd.DatetimeIndex:
+    times = pd.DatetimeIndex(pd.to_datetime(index))
+    if times.tz is not None:
+        # bars dated at local midnight keep their date; intraday bars are grouped into UTC days
+        daily = (times == times.normalize()).all()
+        times = times.tz_localize(None) if daily else times.tz_convert("UTC").tz_localize(None)
+    if times.hasnans or times.has_duplicates:
+        raise ValueError(f"{label}: dates are missing or repeated")
+    return times
+
+
+def _require_daily(index: pd.DatetimeIndex, path: Path) -> None:
+    if len(index) > 2 and np.median(np.diff(index.to_numpy()) / np.timedelta64(1, "D")) > 1:
+        raise ValueError(f"{path} does not hold daily returns: its rows are usually more than a day apart")
+
+
+def read_daily_source(source: str) -> tuple[pd.DataFrame, pd.Series | None]:
+    """Daily returns (one column per strategy) and, for a backtest directory, its equity on the original bars.
+
+    The equity starts with the starting cash, so the first day's entry costs count as a return.
+    """
+    location, _, column = str(source).partition("#")
+    path = _resolve_path(location)
+    if path.is_dir():
+        if column:
+            raise ValueError(f"path#column is for return tables, not backtest directories: {source}")
+        path = path if path.name == "backtest" else path / "backtest"
+        equity = _read_curve(path / "equity_curve.csv", "equity")
+        equity.index = _daily_index(equity.index, source)
+        cash = _safe_float(_read_summary(path / "summary.csv").get("Start Value"))
+        if not cash > 0:
+            raise ValueError(f"summary.csv must contain a positive 'Start Value': {path}")
+        last = equity.resample("1D").last().dropna()
+        _require_daily(last.index, path)
+        daily = anchor_initial_cash(last, cash).pct_change().iloc[1:]
+        return daily.to_frame(path.parent.name), anchor_initial_cash(equity, cash)
+    table = read_backtest_curve(path)
+    if column:
+        if column not in table:
+            raise ValueError(f"No column {column!r} in {path}; it has {list(map(str, table.columns))[:10]}")
+        table = table[[column]]
+    table = table.apply(pd.to_numeric).astype(float)
+    table.index = _daily_index(table.index, source)
+    if (table.index != table.index.normalize()).any():
+        raise ValueError(f"{path} must hold one return per day; its dates carry a time of day")
+    if (table <= -1.0).any(axis=None):
+        raise ValueError(f"{path} holds returns at or below -100%; is it an equity curve instead of returns?")
+    if table.abs().median().max() > 1.0:
+        raise ValueError(f"{path} does not look like returns in fractions (0.01 = 1%)")
+    table = table.sort_index()
+    _require_daily(table.index, path)
+    return table, None
+
+
+def _one_strategy(table: pd.DataFrame, source: str, begin, end) -> pd.Series:
+    if table.shape[1] != 1:
+        raise ValueError(f"{source} has {table.shape[1]} columns; choose one with path#column")
+    series = table.iloc[:, 0].loc[begin:end]
+    series = series.loc[series.first_valid_index():series.last_valid_index()]
+    if series.dropna().empty:
+        raise ValueError(f"{source} has no returns in the requested period")
+    if series.isna().any():
+        raise ValueError(f"{source} has no return on {series.index[series.isna()][0].date()}, inside its period")
+    return series
+
+
+def _infer_days_per_year(index: pd.DatetimeIndex) -> int:
+    """365 for a market open every day (then no day may be missing), otherwise 252."""
+    if (index.dayofweek >= 5).mean() < 0.1:
+        return 252
+    gaps = np.flatnonzero(np.diff(index.to_numpy()) > np.timedelta64(1, "D"))
+    if len(gaps):
+        raise ValueError(f"Returns include weekends but {index[gaps[0]].date()} is not followed by the next day")
+    return 365
+
+
+def _require_days(table: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFrame:
+    """Never fill a missing day: a zero return would change that column's Sharpe and its luck."""
+    out = table.reindex(days)
+    bad = out.columns[out.isna().any()]
+    if len(bad):
+        first = out.index[out[bad[0]].isna()][0].date()
+        raise ValueError(f"{len(bad)} column(s) lack days between {days[0].date()} and {days[-1].date()}, e.g. "
+                         f"{bad[0]} on {first}; use --start-date/--end-date for the common period or drop them")
+    return out
+
+
+def _day_counts(n: int, reps: int, block_size: int, seed: int) -> np.ndarray:
+    """How often each day is drawn in each stationary block bootstrap sample (reps x n)."""
+    bootstrap = StationaryBootstrap(block_size, np.arange(n), seed=seed)
+    return np.stack([np.bincount(sample[0][0], minlength=n) for sample in bootstrap.bootstrap(reps)]).astype(float)
+
+
+def _resampled_sharpe(values: np.ndarray, counts: np.ndarray) -> np.ndarray:
+    """Per-day Sharpe of every column (last axis) in every sample (first axis)."""
+    n = len(values)
+    mean = counts @ values / n
+    variance = (counts @ values**2 / n - mean**2) * n / (n - 1)
+    flat = variance <= 1e-12 * values.var(axis=0)  # a sample without a single trade
+    return np.where(flat, 0.0, mean / np.sqrt(np.where(flat, 1.0, variance)))
+
+
+def compare_daily_returns(a, b, *, days_per_year: int, reps: int = 5000, block_size: int = DAILY_BLOCK,
+                          seed: int = 42) -> dict[str, Any]:
+    """a minus b on the same days, with 95% intervals from drawing the same days for both."""
+    values = np.column_stack([np.asarray(a, dtype=float), np.asarray(b, dtype=float)])
+    if not np.isfinite(values).all():
+        raise ValueError("compare_daily_returns needs finite returns on the same days")
+    if not (values.std(axis=0) > 0).all():
+        raise ValueError("compare_daily_returns needs non-constant returns")
+    root = math.sqrt(days_per_year)
+    counts = _day_counts(len(values), reps, block_size, seed)
+    sharpes = _resampled_sharpe(values, counts) * root
+    means = counts @ (values[:, 0] - values[:, 1]) / len(values) * 1e4
+    observed = values.mean(axis=0) / values.std(axis=0, ddof=1) * root
+    return {
+        "Sharpe Difference": float(observed[0] - observed[1]),
+        "Sharpe Difference 95% Interval": [float(x) for x in np.quantile(sharpes[:, 0] - sharpes[:, 1], [0.025, 0.975])],
+        "Mean Daily Return Difference [bp]": float((values[:, 0] - values[:, 1]).mean() * 1e4),
+        "Mean Daily Return Difference 95% Interval [bp]": [float(x) for x in np.quantile(means, [0.025, 0.975])],
+        "Daily Correlation": float(np.corrcoef(values.T)[0, 1]),
+    }
+
+
+def trials_adjusted_sharpe(strategy, trials: np.ndarray, *, days_per_year: int, reps: int = 5000,
+                           block_size: int = DAILY_BLOCK, seed: int = 42) -> dict[str, Any]:
+    """Sharpe left after allowing for the best of all trials being lucky.
+
+    Every column (the strategy is always one of them) is shifted to mean zero and the same days are drawn for all, so
+    trials that move alike count as few. The adjusted p is how often the best trial, each measured in its own
+    standard errors, reaches the strategy's value. That p is turned back into a Sharpe.
+    It is done twice and the lower Sharpe is kept: with each sample's own spread (needed when rare big losses are
+    missing from a lucky sample) and with the full period's spread (needed for strategies that trade on few days).
+    """
+    chosen = np.asarray(strategy, dtype=float)
+    values = np.column_stack([chosen, np.asarray(trials, dtype=float).reshape(len(chosen), -1)])
+    if not np.isfinite(values).all():
+        raise ValueError("trials_adjusted_sharpe needs finite returns on the same days")
+    spread = values.std(axis=0, ddof=1)
+    if not (spread > 0).all():
+        raise ValueError(f"{int((spread <= 0).sum())} column(s) have constant returns")
+    root = math.sqrt(days_per_year)
+    observed = float(chosen.mean() / spread[0])
+    centered = (values - values.mean(axis=0)) / spread
+    counts = _day_counts(len(values), reps, block_size, seed)
+    results = []
+    for null in (_resampled_sharpe(centered, counts), counts @ centered / len(values)):
+        errors = null.std(axis=0, ddof=1)
+        z = observed / errors[0]
+        hits = int(((null / errors).max(axis=1) >= z).sum())
+        p = (1 + hits) / (1 + reps)
+        reached = NormalDist().inv_cdf(1.0 - p) if hits < reps else 0.0
+        results.append({
+            "Sharpe": observed * root,
+            "Sharpe Standard Error": float(errors[0] * root),
+            "Trials Read": int(values.shape[1] - 1),
+            "Mean Best Sharpe From Luck": float(null.max(axis=1).mean() * root),
+            "Adjusted P": p,
+            "Adjusted Sharpe": float(max(0.0, min(z, reached)) * errors[0] * root),
+            "Adjusted Sharpe Is Lower Bound": bool(hits == 0 and z > reached),
+        })
+    return min(results, key=lambda result: result["Adjusted Sharpe"])
+
+
+def _daily_stats(returns: pd.Series, equity: pd.Series | None, days_per_year: int) -> dict[str, float]:
+    values = returns.to_numpy(dtype=float)
+    loss = _max_drawdown_loss_pct(values)
+    if equity is not None:
+        # keep the last value before the first day as the starting point, then every original bar
+        begin, end = returns.index[0], returns.index[-1] + pd.Timedelta(days=1)
+        inside = equity[(equity.index >= begin) & (equity.index < end)]
+        loss = _max_drawdown_loss_pct(
+            pd.concat([equity[equity.index < begin].iloc[-1:], inside]).pct_change().dropna().to_numpy(dtype=float))
+    return {"Sharpe": float(values.mean() / values.std(ddof=1) * math.sqrt(days_per_year)),
+            "CAGR [%]": _cagr_from_returns(values, days_per_year) * 100.0, "Max Drawdown Loss [%]": loss,
+            "Drawdown Bars": "daily" if equity is None else "original"}
+
+
+def _run_daily(args: argparse.Namespace) -> int:
+    if not (args.compare_to or args.trials):
+        raise SystemExit("--strategy needs --compare-to, --trials or both")
+    if not args.out_dir:
+        raise SystemExit("--strategy needs --out-dir")
+    if args.n_trials is not None:
+        raise SystemExit("--n-trials belongs to --backtest-dir; with --strategy give the tried returns as --trials")
+    reps = 5000 if args.bootstrap_reps is None else args.bootstrap_reps
+    block = DAILY_BLOCK if str(args.block_size).lower() == "auto" else int(args.block_size)
+    if reps < 100 or block <= 0:
+        raise SystemExit("--strategy needs at least 100 bootstrap-reps and a positive block-size (days)")
+    begin = pd.Timestamp(args.start_date).normalize() if args.start_date else None
+    end = pd.Timestamp(args.end_date).normalize() if args.end_date else None
+
+    table, equity = read_daily_source(args.strategy)
+    strategy = _one_strategy(table, args.strategy, begin, end)
+    other = other_equity = None
+    if args.compare_to:
+        table, other_equity = read_daily_source(args.compare_to)
+        other = _one_strategy(table, args.compare_to, begin, end)
+        low, high = max(strategy.index[0], other.index[0]), min(strategy.index[-1], other.index[-1])
+        strategy, other = strategy.loc[low:high], other.loc[low:high]
+        gap = strategy.index.symmetric_difference(other.index)
+        if len(gap):
+            raise ValueError(f"The two strategies differ in {len(gap)} day(s), first {gap[0].date()}")
+    if len(strategy) < MIN_BLOCKS * block:
+        raise ValueError(f"Only {len(strategy)} common days; {block}-day blocks need at least {MIN_BLOCKS * block}")
+    if not args.not_binance_alts:
+        refuse_holdout_rows(strategy.index, ["ALT/USDT:USDT"])
+    per_year = args.days_per_year or _infer_days_per_year(strategy.index)
+    options = {"days_per_year": per_year, "reps": reps, "block_size": block, "seed": int(args.random_seed)}
+
+    result: dict[str, Any] = {
+        "created_at_utc": datetime.now(timezone.utc).isoformat(), "strategy_source": str(args.strategy),
+        "start": strategy.index[0].date().isoformat(), "end": strategy.index[-1].date().isoformat(),
+        "days": len(strategy), "bootstrap": "stationary", **options,
+        "strategy": _daily_stats(strategy, equity, per_year),
+    }
+    if len(strategy) < FEW_BLOCKS * block:
+        result["warning"] = (f"Only {len(strategy) // block} blocks: intervals are too narrow and luck looks smaller than "
+                             f"it is (about {FEW_BLOCKS} blocks are needed)")
+    if other is not None:
+        result["compare_to_source"] = str(args.compare_to)
+        result["compare_to"] = _daily_stats(other, other_equity, per_year)
+        result["difference"] = compare_daily_returns(strategy, other, **options)
+    if args.trials:
+        tried = pd.concat([_require_days(read_daily_source(source)[0], strategy.index) for source in args.trials], axis=1)
+        result["trial_sources"] = list(map(str, args.trials))
+        result["trials"] = trials_adjusted_sharpe(strategy, tried.to_numpy(dtype=float), **options)
+    out_dir = _resolve_path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(result, ensure_ascii=False, indent=2)
+    (out_dir / "strategy_check.json").write_text(text, encoding="utf-8")
+    print(text)
+    return 0
+
+
 def _infer_grid_name(backtest_dir: Path) -> str:
     if backtest_dir.name.lower() != "backtest" or len(backtest_dir.parents) < 2:
         raise ValueError(
@@ -321,6 +576,14 @@ def _default_out_dir(backtest_dirs: list[Path]) -> Path:
 
 def main() -> int:
     args = build_parser().parse_args()
+    if bool(args.strategy) == bool(args.backtest_dir):
+        raise SystemExit("Give either --backtest-dir or --strategy")
+    if args.strategy:
+        return _run_daily(args)
+    if args.compare_to or args.trials or args.days_per_year or args.not_binance_alts:
+        raise SystemExit("--compare-to, --trials, --days-per-year and --not-binance-alts need --strategy")
+    if args.bootstrap_reps is None:
+        args.bootstrap_reps = 1000
     if args.bootstrap_reps <= 0:
         raise SystemExit("bootstrap-reps must be positive")
 

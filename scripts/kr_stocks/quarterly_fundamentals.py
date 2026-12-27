@@ -11,7 +11,9 @@ Input (update_kr_stock_fundamentals.py):
 Each filing becomes one event, active from the day after max(list filing date, rcept_no date).
 The consolidated statement is used when the filing has one, otherwise the separate statement.
 Values that combine filings (Q4 = annual - Q3 year-to-date, TTM) only use filings of the same
-statement type that were already active, so no later information enters an event.
+statement type that were already active, so no later information enters an event. One exception: a
+consolidated TTM whose previous fiscal year exists only in the separate statement uses it when the filing's
+comparative matches the company's own earlier filing, item by item (_switched_previous_year).
 
 - q_*: the latest quarter's three months; Q4 comes from the annual report.
 - ttm_*: year-to-date + previous fiscal year - previous year's same year-to-date (the filing's
@@ -32,6 +34,8 @@ statement type that were already active, so no later information enters an event
 """
 from __future__ import annotations
 
+from functools import partial
+
 from typing import Any
 
 import numpy as np
@@ -42,7 +46,9 @@ from scripts.kr_stocks.dart_xbrl import (
     HALF_REPORT_CODE,
     Q1_REPORT_CODE,
     Q3_REPORT_CODE,
+    annual_filing_versions,
     filing_unit_factor,
+    quarter_filing_versions,
     unit_scale_comparable,
     unit_scale_factors,
 )
@@ -64,6 +70,21 @@ PREVIOUS_QUARTER_CODE = {HALF_REPORT_CODE: Q1_REPORT_CODE, Q3_REPORT_CODE: HALF_
 # A quarter's three months and the year-to-date difference may differ by restatement; larger
 # gaps are only counted in the diagnostics.
 YTD_CHECK_TOLERANCE = 0.01
+# First short fiscal year (spin-off or new company): the next year's comparative year-to-date is used
+# only when it is within this ratio of the company's own earlier filing of that period. Restated
+# comparatives differed by up to about 2% (267250 2018 Q3); comparatives that include the predecessor's
+# months differ by 20% or more.
+FIRST_YEAR_COMPARATIVE_TOLERANCE = 0.05
+# A company that switched from separate only last year to consolidated this year has its previous fiscal
+# year only in the separate statement. That year is used for an item when the filing's
+# comparative year-to-date of that item equals the company's own filing of that period within this many
+# won, so the scope did not change (_switched_previous_year). Restated comparatives (079550 2018 Q3: 562.4억 vs 706.3억)
+# fail.
+OTHER_STATEMENT = {"110": "120", "120": "110"}
+STATEMENT_SWITCH_TOLERANCE = 1.0
+# Report label of the facts table per report code (fact items read filings that are not events, see
+# _facts_only_filings).
+REPORT_BY_CODE = {Q1_REPORT_CODE: "Q1", HALF_REPORT_CODE: "H1", Q3_REPORT_CODE: "Q3", ANNUAL_REPORT_CODE: "FY"}
 
 # Output frame -> True for amounts (missing for non-KRW filings), False for ratios and flags.
 QUARTERLY_FRAMES: dict[str, bool] = {
@@ -380,7 +401,9 @@ def _attach_quarterly_facts(
     from scripts.kr_stocks.dart_bulk_financials import (
         FACT_COLUMN_PREFIX,
         UNIT_CHECK_TAGS,
+        apply_owners_orientation,
         attach_filing_facts,
+        attachment_fact_receipts,
         fact_tags_needed,
         source_values,
     )
@@ -401,23 +424,40 @@ def _attach_quarterly_facts(
         "fundamental_net_income": "fundamental_net_income_ytd",
     }
     reference = events[[reference_columns[column] for column in UNIT_CHECK_TAGS]].to_numpy(dtype="float64")
+    attachment_stats = None
+    if fact_inputs.get("filing_versions") is not None:
+        # Attachment filings carry no financial-statement XBRL (DATA-047); the substituted number is
+        # used for the year-to-date, three-month and comparative columns alike.
+        receipts, attachment_stats = attachment_fact_receipts(key, reference, facts, fact_inputs["filing_versions"])
+        key["rcept_no"] = receipts
     foreign = events["currency"].ne("KRW").to_numpy()
+    # Flows of a short fiscal year are not a year; the first short year keeps them for the next year's
+    # TTM (_after_first_short_year). Its own Q4 and TTM stay missing (_full_year below).
+    first_short = _first_short_year(events, is_annual)
+    flow_mask = (is_annual & ~events["_full_year"] & ~first_short).to_numpy()
     year_to_date, diagnostics, extra = attach_filing_facts(
         key,
         reference,
         facts,
         items,
-        flow_mask=(is_annual & ~events["_full_year"]).to_numpy(),
+        flow_mask=flow_mask,
         foreign=foreign,
         split_rows=fact_inputs.get("split_rows"),
         prior_xbrl_rows=fact_inputs.get("prior_xbrl_rows"),
         calc_pairs=fact_inputs.get("calc_pairs"),
         equity_split_rows=fact_inputs.get("equity_split_rows"),
+        total_rows=fact_inputs.get("total_rows"),
+        # The comparative below reads the same source, so a filing whose bulk comparative column is
+        # empty reads XBRL when that has it (000210 2024 H1, Q3).
+        comparative_column="value_prior",
     )
     tags = sorted(fact_tags_needed(items))
     three_months, _ = source_values(key, facts[facts["tag"].isin(tags)], tags, "value_3m", source=extra["source"])
     three_months = three_months.div(extra["factor"], axis=0)
     three_months.loc[foreign] = np.nan
+    # The three-month column is read without the owners rules; swapped owners / NCI codes (DATA-049)
+    # are read the way the year-to-date column decided.
+    three_months = apply_owners_orientation(three_months, extra["owners_orientation"])
     # The filing's comparative year-to-date: same source, unit factor and rules (owners split and
     # no-NCI checks run again on the comparative column).
     prior_year_to_date, prior_diagnostics, _ = attach_filing_facts(
@@ -425,11 +465,12 @@ def _attach_quarterly_facts(
         reference,
         facts,
         items,
-        flow_mask=(is_annual & ~events["_full_year"]).to_numpy(),
+        flow_mask=flow_mask,
         foreign=foreign,
         split_rows=fact_inputs.get("split_rows_prior"),
         prior_xbrl_rows=fact_inputs.get("prior_xbrl_rows_prior"),
         calc_pairs=fact_inputs.get("calc_pairs_prior"),
+        total_rows=fact_inputs.get("total_rows_prior"),
         value_column="value_prior",
         source=extra["source"],
         factor=extra["factor"],
@@ -454,10 +495,44 @@ def _attach_quarterly_facts(
         events, events[code.eq(Q3_REPORT_CODE)], key="prior_balance_date",
         reference_key="prior_balance_date", columns=columns, extra_by=("currency",),
     )
-    previous_year = _lookup(
-        events, events[is_annual & events["_full_year"]], key="prior_balance_date", columns=columns,
-        extra_by=("currency",),
-    )
+    annual = events[is_annual & events["_full_year"]]
+    previous_year = _lookup(events, annual, key="prior_balance_date", columns=columns, extra_by=("currency",))
+    read_filing = partial(_facts_only_filings, fact_inputs=fact_inputs, items=items,
+                          columns={flow[name]: column for name, column in ytd_columns.items()})
+    # The previous annual filing's other statement (one statement per filing is an event) where the
+    # event's own statement has no annual event: 079550 2018 H1/Q3 separate, FY2017 consolidated. Same
+    # statement throughout, so the usual TTM. Only where that filing's two statements have the same net
+    # income: a separate event that exists because the consolidated values are missing (004990 2016 Q3,
+    # FY2015 consolidated 791.6억, separate 368.3억) is not given a separate year.
+    # The filing's unit factor (the main call's) is applied to its other statement too: both statements
+    # of a filing written x1000 agree with each other (079550 FY2018 separate facts are x1e6).
+    annual_factor = pd.Series(extra["factor"], index=events.index).loc[annual.index].to_numpy()
+    other_annual = (_other_statement_annual(annual, read_filing, annual_factor) if columns
+                    else annual.iloc[:0].assign(_agrees=np.nan))
+    # Looked up with the failing filings too, so an amendment that fails is not replaced by its
+    # original (080440 FY2020: original agrees, amendment does not).
+    other_year = _lookup(events, other_annual, key="prior_balance_date", columns=[*columns, "_agrees"],
+                         extra_by=("currency",))
+    other_year = other_year[columns].where(other_year["_agrees"].eq(1.0), axis=0)
+    other_year = other_year.where(previous_year.isna())
+    previous_year = previous_year.where(previous_year.notna(), other_year)
+    switched = pd.DataFrame(np.nan, index=events.index, columns=columns)
+    own_from_facts = events.iloc[:0]
+    if "_statement_switch" in events and columns:
+        # Each fact item is checked on its own comparative (owners net income differs from net income
+        # where the other statement has non-controlling interests). The earlier filing may be missing
+        # from the events (the quarterly values start in 2016): it is then read from the facts table
+        # (000240 2016 Q1-Q3 consolidated comparatives = the 2015 separate XBRL filings to the won).
+        switch = events["_statement_switch"].astype(bool)
+        comparative = pd.DataFrame(
+            {ytd_columns[name]: prior_year_to_date[flow[name]].to_numpy() for name in flow}, index=events.index)
+        own_from_facts = _year_ago_from_facts(events[switch], events, fact_inputs["facts"], read_filing)
+        switched = _switched_previous_year(
+            events, annual, switch, columns, comparative,
+            own_references=pd.concat([events, own_from_facts], ignore_index=True))
+        previous_year = previous_year.where(previous_year.notna(), switched)
+    first_previous, first_own, first_usable, first_no_prior = _after_first_short_year(
+        events, is_annual, first_short, columns)
     out: dict[str, pd.Series] = {}
     counts: dict[str, dict[str, int]] = {}
     is_first = code.eq(Q1_REPORT_CODE)
@@ -474,7 +549,9 @@ def _attach_quarterly_facts(
         quarter = quarter.where(~is_annual, (values - third_quarter[column]).where(events["_full_year"]))
         prior = pd.Series(prior_year_to_date[tag].to_numpy(), index=events.index).where(values.notna())
         ttm = (values + previous_year[column] - prior).where(~is_annual, values)
-        ttm = ttm.where(events["_full_year"])
+        first_year = _first_year_ttm(values, first_previous[column], prior, first_own[column],
+                                     first_usable, first_no_prior)
+        ttm = ttm.where(ttm.notna(), first_year).where(events["_full_year"])
         out[f"{FACT_COLUMN_PREFIX}q_{name}"] = quarter
         out[f"{FACT_COLUMN_PREFIX}ttm_{name}"] = ttm
         counts[name] = {
@@ -484,11 +561,185 @@ def _attach_quarterly_facts(
             "q_from_previous_quarter": int((~is_annual & ~is_first & own.isna() & quarter.notna()).sum()),
             "q4_from_annual": int((is_annual & quarter.notna()).sum()),
             "ttm": int(ttm.notna().sum()),
+            "ttm_statement_switch": int((ttm.notna() & switched[column].notna()).sum()),
+            "ttm_other_statement_year": int((ttm.notna() & other_year[column].notna()).sum()),
+            "ttm_after_first_short_year": int((ttm.notna() & first_year.notna()).sum()),
         }
     events = events.drop(columns=columns).assign(**{
         column: series.replace([np.inf, -np.inf], np.nan) for column, series in out.items()
     })
-    return events, list(out), {**diagnostics, "quarterly": counts, "comparative": prior_diagnostics}
+    extra_diagnostics = {} if attachment_stats is None else {"attachment_filings": attachment_stats}
+    extra_diagnostics["facts_only_filings"] = {"other_statement_annual": len(other_annual),
+                                               "year_ago_for_switch": len(own_from_facts)}
+    return events, list(out), {
+        **diagnostics, "quarterly": counts, "comparative": prior_diagnostics, **extra_diagnostics}
+
+
+def _facts_only_filings(
+    rows: pd.DataFrame, *, fact_inputs: dict[str, Any], items: dict[str, str], columns: dict[str, str],
+    factor: np.ndarray | None = None,
+) -> pd.DataFrame:
+    """rows (stock_code, period_end, statement, rcept_no, currency, ...) with the year-to-date of each
+    tag in columns (tag -> column) and of NET_INCOME_TAG (_net_income) read from the facts table by
+    attach_filing_facts with the rules of the main call. factor: the unit factor per row; without it
+    there is no published value to check the unit against (factor 1: a filing a year earlier only
+    enters through a comparison to the won, which a scaled filing fails)."""
+    from scripts.kr_stocks.dart_bulk_financials import NET_INCOME_TAG, UNIT_CHECK_TAGS, attach_filing_facts
+
+    if rows.empty:
+        return rows.assign(_net_income=np.nan, **{column: np.nan for column in columns.values()})
+    rows = rows.reset_index(drop=True)
+    key = pd.DataFrame({
+        "stock_code": rows["stock_code"].astype(str).to_numpy(),
+        "period_end": pd.to_datetime(rows["period_end"]).dt.strftime("%Y%m%d").to_numpy(),
+        "statement": rows["statement"].astype(str).to_numpy(),
+        "rcept_no": rows["rcept_no"].astype(str).to_numpy(),
+    })
+    values, _, _ = attach_filing_facts(
+        key,
+        np.full((len(key), len(UNIT_CHECK_TAGS)), np.nan),
+        fact_inputs["facts"],
+        {**items, "_net_income": NET_INCOME_TAG},
+        flow_mask=np.zeros(len(key), dtype=bool),
+        foreign=rows["currency"].ne("KRW").to_numpy(),
+        split_rows=fact_inputs.get("split_rows"),
+        prior_xbrl_rows=fact_inputs.get("prior_xbrl_rows"),
+        calc_pairs=fact_inputs.get("calc_pairs"),
+        equity_split_rows=fact_inputs.get("equity_split_rows"),
+        total_rows=fact_inputs.get("total_rows"),
+        factor=None if factor is None else np.asarray(factor, dtype="float64"),
+        comparative_column="value_prior",
+    )
+    return rows.assign(_net_income=values[NET_INCOME_TAG].to_numpy(),
+                       **{column: values[tag].to_numpy() for tag, column in columns.items()})
+
+
+def _other_statement_annual(annual: pd.DataFrame, read_filing, factor: np.ndarray) -> pd.DataFrame:
+    """The other statement of each annual event's filing, read from the facts table (read_filing,
+    _facts_only_filings, with the filing's unit factor), with _agrees 1.0 where both statements' net
+    income agree within STATEMENT_SWITCH_TOLERANCE, else 0.0. Same activation date and period as the event."""
+    both = pd.concat([annual, annual.assign(statement=annual["statement"].map(OTHER_STATEMENT).fillna(""))],
+                     ignore_index=True)
+    read = read_filing(both, factor=np.concatenate([factor, factor]))
+    own, other = read.iloc[:len(annual)], read.iloc[len(annual):].reset_index(drop=True)
+    agrees = np.abs(own["_net_income"].to_numpy() - other["_net_income"].to_numpy()) <= STATEMENT_SWITCH_TOLERANCE
+    return other.assign(_agrees=agrees.astype("float64"))
+
+
+def _year_ago_from_facts(
+    candidates: pd.DataFrame, events: pd.DataFrame, facts: pd.DataFrame, read_filing
+) -> pd.DataFrame:
+    """Filings of the facts table that are the candidates' own filing a year earlier in the other
+    statement (same company, report and currency) and are not events, read by read_filing; activation
+    the day after the date in the receipt number (they were filed long before the candidates)."""
+    if candidates.empty or "report" not in facts:
+        return events.iloc[:0]
+    wanted = pd.DataFrame({
+        "stock_code": candidates["stock_code"].astype(str).to_numpy(),
+        "corp_code": candidates["corp_code"].to_numpy(),
+        "reprt_code": candidates["reprt_code"].to_numpy(),
+        "currency": candidates["currency"].to_numpy(),
+        "statement": candidates["statement"].map(OTHER_STATEMENT).fillna("").to_numpy(),
+        "_period": (candidates["period_end"] - pd.DateOffset(years=1)).dt.strftime("%Y%m%d").to_numpy(),
+    }).drop_duplicates()
+    wanted["report"] = wanted["reprt_code"].map(REPORT_BY_CODE)
+    filings = facts[["stock_code", "period_end", "statement", "report", "rcept_no"]].drop_duplicates().astype(str)
+    filings = filings.rename(columns={"period_end": "_period"}).merge(
+        wanted, on=["stock_code", "_period", "statement", "report"])
+    known = set(zip(events["rcept_no"].astype(str), events["statement"].astype(str)))
+    filings = filings[[pair not in known for pair in zip(filings["rcept_no"], filings["statement"])]]
+    filings = filings.assign(
+        period_end=pd.to_datetime(filings["_period"], format="%Y%m%d"),
+        activation_date=pd.to_datetime(filings["rcept_no"].str.slice(0, 8), format="%Y%m%d") + pd.Timedelta(days=1),
+    ).drop(columns=["_period", "report"])
+    return read_filing(filings)
+
+
+def _first_short_year(events: pd.DataFrame, is_annual: pd.Series) -> pd.Series:
+    """Annual reports of a company's first fiscal period when it is shorter than a year (spin-off or
+    new company). A short year after earlier periods is a fiscal-year change and is not included: its
+    next-year comparatives cover another period."""
+    first_end = events.groupby("corp_code")["period_end"].transform("min")
+    return is_annual & ~events["_full_year"] & events["period_start"].notna() & first_end.ge(events["period_start"])
+
+
+def _after_first_short_year(
+    events: pd.DataFrame, is_annual: pd.Series, first_short: pd.Series, columns: list[str]
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
+    """Terms of TTM = YTD + previous year - prior YTD for quarterly reports whose previous fiscal year is
+    the company's first, short year (start S). With P the report's period end, the last twelve months
+    start at W = P + 1 day - 1 year. Usable when S <= W: the short year covers S..FY end and the prior
+    YTD must cover S..P - 1 year, so the sum is twelve months; S = W leaves no prior period (prior 0).
+    S > W: the company is younger than twelve months and TTM stays missing.
+
+    Returns (short-year values, the company's own filing of P - 1 year starting at S (its YTD
+    columns), usable rows, rows with no prior period)."""
+    shorts = events[first_short].assign(_short_start=events["period_start"])
+    previous = _lookup(events, shorts, key="prior_balance_date", columns=[*columns, "_short_start"],
+                       extra_by=("currency",))
+    start = pd.to_datetime(previous["_short_start"])
+    window_start = events["period_end"] + pd.Timedelta(days=1) - pd.DateOffset(years=1)
+    usable = ~is_annual & start.notna() & start.le(window_start)
+    no_prior = usable & start.eq(window_start)
+    own = _lookup(
+        events.assign(_year_ago=events["period_end"] - pd.DateOffset(years=1), _start=start),
+        events.assign(_start=events["period_start"]),
+        key="_year_ago",
+        columns=columns,
+        extra_by=("_start", "currency"),
+    )
+    return previous[columns], own, usable, no_prior
+
+
+def _first_year_ttm(
+    ytd: pd.Series, previous: pd.Series, comparative: pd.Series, own: pd.Series,
+    usable: pd.Series, no_prior: pd.Series,
+) -> pd.Series:
+    """TTM after a first short year (_after_first_short_year): the comparative YTD when it agrees with
+    the company's own filing (FIRST_YEAR_COMPARATIVE_TOLERANCE; equal zeros agree), 0 when there is no
+    prior period."""
+    agrees = (comparative.sub(own).abs() <= FIRST_YEAR_COMPARATIVE_TOLERANCE * own.abs()) & own.notna()
+    prior = comparative.where(agrees).where(~no_prior, 0.0)
+    return (ytd + previous - prior).where(usable)
+
+
+def _statement_switch(events: pd.DataFrame, annual: pd.DataFrame, is_annual: pd.Series) -> pd.Series:
+    """Consolidated quarterly events whose previous fiscal year has no consolidated annual event but a
+    separate one (_switched_previous_year decides per item whether that year is used). No consolidated
+    annual report means no subsidiaries at that year end, so the separate year has the same scope once the
+    comparative agrees. The other way (separate now, consolidated last year) is not used: a subsidiary held
+    only in the last quarter of that year agrees with every year-to-date comparative and still enters the
+    year (in the test build 96 of 276 such separate events had owners TTM different from net income TTM)."""
+    marked = annual.assign(_has=1.0)
+    flipped = events.assign(statement=events["statement"].map(OTHER_STATEMENT).fillna(""))
+    has_same = _lookup(events, marked, key="prior_balance_date", columns=["_has"], extra_by=("currency",))["_has"].eq(1.0)
+    has_other = _lookup(flipped, marked, key="prior_balance_date", columns=["_has"], extra_by=("currency",))["_has"].eq(1.0)
+    return ~is_annual & events["statement"].eq("110") & ~has_same & has_other
+
+
+def _switched_previous_year(
+    events: pd.DataFrame, annual: pd.DataFrame, switch: pd.Series, columns: list[str], comparative: pd.DataFrame,
+    own_references: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Per item (columns: year-to-date columns; comparative: the events' comparative of each, same column
+    names): the other statement's previous fiscal year where switch and the event's comparative equals
+    the company's own filing of that period a year earlier (same report code, other statement, active by
+    then) within STATEMENT_SWITCH_TOLERANCE; NaN elsewhere. Each item is checked by itself: net income
+    agreeing says nothing about owners net income when the other statement has non-controlling interests
+    (002700 2017 H1). The comparative is checked against the earlier filing, not against the same filing's
+    other statement: a separate comparative under the cost method differs (000240 2016 Q1 consolidated
+    344억, separate 179억). own_references (default events): the filings the earlier one is looked up in."""
+    flipped = events.assign(statement=events["statement"].map(OTHER_STATEMENT).fillna(""))
+    previous = _lookup(flipped, annual, key="prior_balance_date", columns=columns, extra_by=("currency",))
+    own = _lookup(
+        flipped.assign(_year_ago=events["period_end"] - pd.DateOffset(years=1)),
+        events if own_references is None else own_references,
+        key="_year_ago",
+        columns=columns,
+        extra_by=("reprt_code", "currency"),
+    )
+    agrees = (comparative[columns] - own).abs() <= STATEMENT_SWITCH_TOLERANCE
+    return previous.where(agrees & switch.to_numpy()[:, None])
 
 
 def _change(current: pd.Series, previous: pd.Series) -> pd.Series:
@@ -518,7 +769,8 @@ def build_quarterly_events(
     fact_inputs: {"facts", "items", "split_rows", "prior_xbrl_rows", "calc_pairs"} as for
     dart_bulk_financials.attach_filing_facts, facts of every report, and the same three loaded with
     value_column="value_prior" ("split_rows_prior", ...), and "equity_split_rows" for owners equity (a
-    balance item: its comparative is not used, so no prior rows are needed); adds the fact columns listed in
+    balance item: its comparative is not used, so no prior rows are needed), "total_rows" and
+    "total_rows_prior" (dart_bulk_financials.load_total_rows); adds the fact columns listed in
     diagnostics["fact_items"]["columns"]."""
     rows = _quarterly_rows(quarterly_values)
     if annual_xbrl_values is not None and not annual_xbrl_values.empty:
@@ -558,6 +810,13 @@ def build_quarterly_events(
         columns=[f"{item}_ytd" for item in FLOW_ITEMS],
         extra_by=("currency",),
     )
+    statement_switch = _statement_switch(events, annual, is_annual)
+    events["_statement_switch"] = statement_switch
+    ytd_columns = [f"{item}_ytd" for item in FLOW_ITEMS]
+    switched = _switched_previous_year(
+        events, annual, statement_switch, ytd_columns,
+        events[[f"{item}_prior_ytd" for item in FLOW_ITEMS]].set_axis(ytd_columns, axis=1))
+    previous_year = previous_year.where(previous_year.notna(), switched)
     third_quarter = _lookup(
         events,
         third,
@@ -572,6 +831,9 @@ def build_quarterly_events(
     after_short_year = _lookup(events, short_years, key="prior_balance_date", columns=["_short_year"])[
         "_short_year"
     ].eq(1.0)
+    first_short = _first_short_year(events, is_annual)
+    first_previous, first_own, first_usable, first_no_prior = _after_first_short_year(
+        events, is_annual, first_short, [f"{item}_ytd" for item in FRAME_FLOW_ITEMS])
     for item in FRAME_FLOW_ITEMS:
         name = item.removeprefix("fundamental_")
         ytd, prior_ytd = events[f"{item}_ytd"], events[f"{item}_prior_ytd"]
@@ -586,6 +848,8 @@ def build_quarterly_events(
             ~is_annual, (prior_ytd - third_quarter[f"{item}_prior_ytd"]).where(~after_short_year)
         )
         ttm = (ytd + previous_year[f"{item}_ytd"] - prior_ytd).where(~is_annual, ytd)
+        ttm = ttm.where(ttm.notna(), _first_year_ttm(
+            ytd, first_previous[f"{item}_ytd"], prior_ytd, first_own[f"{item}_ytd"], first_usable, first_no_prior))
         events[f"fundamental_q_{name}"] = three_months.where(~is_annual | events["_full_year"])
         events[f"fundamental_ttm_{name}"] = ttm.where(events["_full_year"])
         events[f"fundamental_q_{name}_yoy"] = _change(events[f"fundamental_q_{name}"], prior_three_months)
@@ -601,6 +865,14 @@ def build_quarterly_events(
     events["fundamental_q_available"] = 1.0
     fact_columns: list[str] = []
     fact_diagnostics: dict[str, object] | None = None
+    if fact_inputs is not None and {"corp_code", "report_nm"} <= set(disclosures.columns):
+        # The builder's disclosure list always has these; small lists without report names have no
+        # attachment filings to substitute.
+        fact_inputs = {
+            "filing_versions": pd.concat(
+                [annual_filing_versions(disclosures), quarter_filing_versions(disclosures)], ignore_index=True),
+            **fact_inputs,
+        }
     if fact_inputs is not None:
         events, fact_columns, fact_diagnostics = _attach_quarterly_facts(events, is_annual, fact_inputs)
     krw = events["currency"].eq("KRW")
@@ -627,12 +899,14 @@ def build_quarterly_events(
         gap = (difference - quarter).abs() > YTD_CHECK_TOLERANCE * quarter.abs().clip(lower=1.0)
         ytd_gaps[item] = {"checked": int(valid.sum()), "mismatch": int((valid & gap).sum())}
 
+    used = switched["fundamental_net_income_ytd"].notna()
     diagnostics = {
         "rule": (
             "one event per filing from the day after max(list date, rcept_no date); consolidated "
             "statement first; Q4 = annual - Q3 year-to-date and TTM = year-to-date + previous fiscal "
             "year - previous year's year-to-date, both from filings already active with the same "
-            "statement; non-KRW amounts missing"
+            "statement (consolidated TTM: the separate previous year when the comparative matches the "
+            "company's earlier filing); non-KRW amounts missing"
         ),
         "events": len(events),
         "events_by_report_code": {str(k): int(v) for k, v in events["reprt_code"].value_counts().sort_index().items()},
@@ -642,6 +916,10 @@ def build_quarterly_events(
         "short_fiscal_years": int((~events["_full_year"]).sum()),
         "non_krw_events": int((~krw).sum()),
         "ttm_net_income_events": int(events["fundamental_ttm_net_income"].notna().sum()),
+        "statement_switch_events": int(statement_switch.sum()),
+        "statement_switch_used": {item: int(switched[f"{item}_ytd"].notna().sum()) for item in FLOW_ITEMS},
+        "statement_switch_examples": events.loc[used, ["stock_code", "rcept_no", "statement"]]
+        .assign(period_end=events.loc[used, "period_end"].dt.strftime("%Y%m%d")).head(20).to_dict("records"),
         "unit_scale": unit_diagnostics,
         "ytd_consistency": ytd_gaps,
     }

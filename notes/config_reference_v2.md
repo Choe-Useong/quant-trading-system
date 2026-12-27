@@ -57,6 +57,18 @@ grid config는 보통 아래 블록으로 구성한다.
 | `grid` | 치환할 후보값들. 값은 숫자/문자/불리언처럼 hash 가능한 단순값만 권장한다. |
 | `constraints` | 잘못된 grid 조합을 제거하는 조건식. |
 
+**자료 폴더 고르기.** 매매 종목의 자료는 `source_cache_dir` 한 폴더에서만 읽는다(벤치마크는 `benchmark_source_cache_dir`로 따로 줄 수 있다).
+폴더에 쓰지 않는 종목이 더 있어도 되며, 매매할 종목은 `allowed_markets`로 고른다.
+
+- 새 폴더를 만들기 전에 필요한 종목과 기간이 모두 든 폴더가 이미 있는지 본다. 미국 1배·2배 ETF는
+  `data/stocks_cache/global_etf_1x_2x_sector17_tip_daily_end20261203`(33종목과 별도 `tip_price`)부터 확인한다.
+- 없는 종목이 필요할 때만 만든다. 그 종목만 담지 말고 기존 종목에 더해 만들고, 끝 날짜를 이름에 넣고 덮어쓰지 않는다.
+  설정에는 자료의 끝 날짜를 고정하는 옵션이 없어, 폴더를 갱신하면 옛 결과를 다시 만들 수 없다.
+- 매매하지 않고 참조만 하는 종목은 `signal_price`에 넣지 않고 `tip_price`처럼 별도 파일로 둔다. 피처는 허용 종목과
+  참조 종목을 함께 읽으므로 `signal_price`에 있으면 순위에 섞인다.
+- 휴장일이 다른 나라의 종목을 한 폴더에 날짜 합집합으로 섞지 않는다. 휴장일이 행으로 들어가 행 수로 세는 이동 기간이 달라진다.
+- 수정주가는 받은 날에 따라 전 기간의 수준이 다를 수 있다. 폴더끼리 비교할 때는 가격이 아니라 일별 수익률을 본다.
+
 `backtest_spec_template.prune_inactive_price_columns`는 `true`, `false`, `"auto"`를 받는다.
 기본 `"auto"`는 명시한 `allowed_markets`가 없을 때 켜진다. 켜면 기본 비중·헤지 계산을
 마친 뒤 전 기간 비중이 0/결측인 종목을 목표 비중표와 가격 로딩 대상에서 함께 제외한다.
@@ -153,6 +165,8 @@ Universe는 “무엇을 후보로 고르고 어떤 필터를 적용할지” �
 | `allowed_markets`, `allowed_markets_file` | 허용 종목 직접 지정 또는 파일 지정 |
 | `excluded_markets`, `excluded_markets_file` | 제외 종목 직접 지정 또는 파일 지정 |
 | `value_filters` | 절대 조건 필터 |
+| `min_age_days` | 캐시의 첫 가격부터 이 일수 이상 지난 종목만 후보로 둠. 경과일 기준은 피처 설정의 `age_days`와 같음 |
+| `start_min_cross_section_size` | 정렬 점수가 있고 허용 종목·경고·`min_age_days` 조건을 지난 종목이 처음으로 이 수 이상이 되는 날부터 선정을 시작함. `value_filters`와 순위 필터를 적용하기 전의 수임. 시작한 뒤 줄어도 멈추지 않음. 기본 0(제한 없음) |
 | `rank_filters`, `filter_stages` | 시총/거래대금 상위 N 같은 단계형 필터 |
 
 ### 선택 종목을 유지하고 빈자리만 채우기
@@ -220,9 +234,30 @@ grid/TPE, PBO·SPA 재실행, WF 경로에서 사용한다.
 - 실제 체결 결과·주문 거절·강제청산을 되돌려 받는 기능은 아니다. 최대 보유 수와 시계는
   목표 기준이며 실제 계좌 보유와 달라질 수 있다. 기존 주문·펀딩·증거금 계산은 변경하지 않는다.
 
+### 종목마다 다른 조건으로 점수 만들기 (`market_scores_spec_template`)
+
+`rules`에 종목별 규칙을 적어 점수 표 하나를 만든다. 점수 이름은 `output_column`(기본 `custom_score`)이고, 이 이름을
+universe의 `feature_column` 등에 피처처럼 쓴다. `components`의 피처는 0보다 크면 1, 아니면(결측 포함) 0으로 센다.
+`mode`가 `weighted_sum`(기본)이면 `weight`(기본 1)를 곱해 더하고, `all_true`면 모두 1일 때만 1이다. 규칙이 없는
+종목은 0이다. 비중 계산에 쓸 점수는 `weight_market_scores_spec_template`에 같은 형식으로 적는다.
+
+```json
+{
+  "output_column": "custom_score",
+  "rules": [
+    {"market": "QQQ", "mode": "all_true", "components": [{"feature_column": "above_sma200"}]}
+  ]
+}
+```
+
 ## Weight Spec
 
 Weight는 선택된 후보를 실제 목표 비중으로 바꾼다.
+
+다음 키는 읽기만 하고 비중 계산에 쓰지 않는다. 설정에 적어도 결과가 달라지지 않는다: `rank_power`,
+`max_positions`, `incremental_step_size`, `incremental_step_up`, `incremental_step_down`,
+`incremental_min_weight`, `incremental_max_weight`. 보유 종목 수는 universe의 `top_n`으로 정한다.
+`universe_name`은 결과 이름에만 쓴다.
 
 ### change_only의 변경 범위
 
@@ -447,6 +482,7 @@ Weight는 선택된 후보를 실제 목표 비중으로 바꾼다.
 ```
 
 `rank_fixed`는 선택된 종목을 다시 랭크해서 앞에서부터 고정 비중을 준다. 예를 들어 top2에 `rank_weights=[0.8, 0.2, 0.0]`이면 1등 80%, 2등 20%다.
+`rank_weight_lag`(기본 0)는 이 순위에 쓰는 피처를 몇 행 늦출지 정한다.
 
 종목별 상태에 따라 고정 비중을 줄이려면 `position_score_feature`를 배수로 지정한다.
 
@@ -509,6 +545,61 @@ Weight는 선택된 후보를 실제 목표 비중으로 바꾼다.
 ```
 
 `rounding`은 가장 가까운 단계인 `nearest`, 항상 낮은 단계인 `floor`, 항상 높은 단계인 `ceil`을 지원한다. `min_weight=0.5`, `step_size=0.1`이면 가능한 배수는 `0.5, 0.6, 0.7, 0.8, 0.9, 1.0`이다. 입력 결측은 유지하고 범위를 벗어난 값은 상하한으로 제한한다. 단계 경계를 자주 왕복하면 `change_only`에서도 거래가 발생하므로 이 변환 자체가 히스테리시스를 제공하지는 않는다.
+
+### 지표 값에 따른 비중 (`weighting: "feature_value"`)
+
+`position_score_feature`(필수)의 값을 비중 배수로 쓴다. 값을 `feature_value_scale`(기본 1)로 나누고
+`feature_value_clip_min`(기본 0)과 `feature_value_clip_max`(기본 1) 사이로 자른 뒤, 배수가 0보다 큰 종목 수로
+`gross_exposure`를 나눠 곱한다. 배수가 모두 1이면 동일가중과 같고, 1보다 작으면 남는 몫은 현금이다.
+비중 합을 다시 `gross_exposure`에 맞추지 않는다. 결측은 0으로 바꾼 뒤 자르므로, `feature_value_clip_min`이 0보다
+크면 값이 없는 종목도 그 하한만큼 비중을 받는다.
+
+### 상관을 반영한 비중 (`weighting: "hrp"`, `"cluster_equal"`)
+
+선택된 종목의 과거 수익률로 비중을 정한다. 조정일 당일 가격은 쓰지 않고 직전 행까지만 쓴다.
+
+- `hrp`(계층적 위험균등배분): 상관이 가까운 순서로 종목을 줄 세우고 둘씩 나누면서 변동이 작은 쪽에 더 준다.
+- `cluster_equal`: 상관이 `cluster_corr_threshold` 이상인 종목을 한 묶음으로 잇고, 묶음끼리 같은 몫을 준 뒤 묶음
+  안에서 똑같이 나눈다. A와 B, B와 C가 이어지면 A와 C의 상관이 낮아도 같은 묶음이다.
+
+| `hrp` 키 | `cluster_equal` 키 | 기본값 | 의미 |
+|---|---|---|---|
+| `hrp_window` | `cluster_corr_window` | 126 | 상관을 계산할 수익률 행 수 |
+| `hrp_min_valid_ratio` | `cluster_min_valid_ratio` | 0.9 | 종목마다 있어야 하는 수익률 비율 |
+| `hrp_min_pair_obs_ratio` | `cluster_min_pair_obs_ratio` | 0.8 | 두 종목에 함께 있어야 하는 수익률 비율 |
+| `hrp_price_feature` | `cluster_price_feature` | `trade_price` | 수익률을 계산할 가격 |
+| `hrp_linkage_method` | 없음 | `single` | 가까운 종목을 잇는 방법(SciPy `linkage`의 `method`) |
+| 없음 | `cluster_corr_threshold` | 0.85 | 한 묶음으로 볼 최소 상관(−1~1) |
+
+자료가 위 기준보다 부족하거나 계산할 수 없으면 오류 없이 그날만 동일가중으로 바뀐다. 두 방식 모두
+`gross_exposure`를 곱한다.
+
+### 시가총액 비례 비중과 종목 상한 (`weighting: "proportional"`)
+
+```json
+{
+  "weighting": "proportional",
+  "position_score_feature": "market_cap_raw", "position_score_lag": 5,
+  "max_asset_weight": 0.15,
+  "breach_weight": 0.2, "breach_lag": 3, "breach_price_feature": "total_return_price_raw",
+  "rebalance_frequency": "quarter_end"
+}
+```
+
+선택된 종목을 `position_score_feature` 값(시가총액 등)에 비례해 담는다. 값이 없거나 0 이하인 종목은 담지 않는다.
+
+| 옵션 | 의미 (기본값) |
+|---|---|
+| `max_asset_weight` | 없음. 조정할 때 한 종목의 최대 비중. 넘는 몫은 나머지에 비례해 나눈다. 종목 수가 모자라 지킬 수 없으면 오류다 |
+| `breach_weight` | 없음. 조정일 사이에 종가 비중이 이 값을 넘으면 `max_asset_weight`까지 줄인다. `max_asset_weight`보다 커야 한다 |
+| `breach_lag` | `1`. 넘은 날부터 줄이는 날까지의 행 수. 줄이는 비율은 넘은 날 정한다. 그 사이 정기 조정이 오면 정기 조정이 대신한다 |
+| `breach_price_feature` | `trade_price`. 조정 뒤 비중 변화를 따라갈 가격 피처. `price_column`과 같은 가격을 쓴다 |
+
+- `rebalance_frequency: "quarter_end"`는 각 분기의 마지막 행이다. 분기가 끝났는지 알 수 없는 마지막 행은 조정일로 보지 않으므로 실거래 목표 계산에는 쓰지 않는다. `quarterly`는 분기의 첫 행이다.
+- `breach_weight`는 `gross_exposure`(1이 아닌 값), `gross_exposure_feature`, `defensive_sleeve`, `portfolio_vol_target`, `hedge`, `target_average`와 함께 쓸 수 없다. 적용일 종가까지의 가격으로 비중을 정하므로 `engine="vectorbt"`와 종가 체결에서만 쓴다(시가 체결이면 오류).
+- `change_only` 출력과 함께 쓸 수 없다. 목표가 직전과 같아도 그사이 변한 비중을 되돌려야 하기 때문이다.
+- 규칙 계산은 `lib/weights_v2.py`에 있고 지수 재현 스크립트의 규칙 지수도 같은 코드를 쓴다.
+- 예: `configs/stocks/grid_kr_index_kospi_top200_cap15_v2.json`(코스피 상위 200, 180위 진입·220위 이탈 완충, 상장 80일, 15% 상한, 비상선 끔/20%). `execution_availability`를 켜면 거래정지 종목의 주문이 다음 거래일로 밀려, 정지 종목도 마지막 가격으로 바꾸는 규칙 지수와 값이 조금 다르다(2014-03-31~2026-12-22 최종값 3532.85 대 3542.98).
 
 ### 포트폴리오 변동성 타기팅
 
@@ -751,6 +842,7 @@ PBO·SPA(`scripts/research/analyze_pbo.py`, `analyze_spa.py`, 워크포워드 �
 | `capital` | 계좌 자산 대비 배율(0 이상, 합이 1을 넘어도 됨). 0이면 해당 sleeve 제외 |
 | `universe_spec` | 생략하면 최상위 계좌 universe 사용 |
 | `weight_spec` | 기존 비중 spec. `hedge`·`defensive_sleeve`·중첩 `strategy_sleeves`는 거부 |
+| `zero_markets` | 종목 목록(기본 없음). 순위와 종목 수에는 넣고, 비중 계산(`target_average` 포함)이 끝난 뒤 이 sleeve에서만 뺀다. 빠진 몫은 다른 종목에 나누지 않는다. `excluded_markets`는 순위 전에 뺀다 |
 
 동작 규칙:
 

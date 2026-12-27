@@ -26,8 +26,10 @@ from scripts.kr_stocks.dart_bulk_financials import (  # noqa: E402
     load_annual_facts,
     load_annual_split_rows,
     load_annual_xbrl_rows,
+    load_total_rows,
     parse_fact_items,
 )
+from scripts.kr_stocks.dart_share_counts import SHARE_COUNT_FILE, merge_dart_sources  # noqa: E402
 from scripts.kr_stocks.dart_xbrl import (
     XBRL_ITEM_COLUMNS,
     annual_filing_versions,
@@ -114,6 +116,25 @@ HOLDING_COMPANY_KSIC = "64992"
 FINANCIAL_HOLDING_NAME = "금융지주"
 # A REIT must carry "부동산투자회사" in its name (부동산투자회사법).
 REIT_NAME = "부동산투자회사"
+# KRX labelled many KOSPI holding companies 기타금융 (most in 2017-07..2019-05: SK이노베이션, 두산밥캣,
+# 대웅...). On KOSPI dates an other-finance label counts only if the OpenDART industry code is financial
+# (KSIC 64-66). KOSDAQ keeps the label: a SPAC's later merger gives it an operating code, which would
+# reclassify its SPAC years with hindsight (DATA-046).
+FINANCIAL_KSIC_PREFIXES = ("64", "65", "66")
+KOSPI_MARKET_CODE = 1.0
+# OpenDART cuts some codes to "649", which also covers venture capital and SPACs. These 649 companies
+# were read in an annual report as non-financial holding companies (receipt numbers; DATA-046).
+CHECKED_NON_FINANCIAL_649 = {
+    "001230": "20260318000823",  # 동국홀딩스: 철강 자회사 지주
+    "001800": "20260318000838",  # 오리온홀딩스: 식품 자회사 지주
+    "004800": "20260312000976",  # 효성: 정보통신·펌프·수입차 등, 섬유·중공업 자회사
+    "012320": "20260323001615",  # 경동인베스트: 플랜트·물류·발전 자회사
+    "012630": "20250318001151",  # HDC: 건설·부동산 자회사 지주
+    "034810": "20260323001389",  # 해성산업: 제지·산업용품·반도체부품 자회사
+    "107590": "20260319001135",  # 미원홀딩스: 화학 자회사 지주, 상품매출·창고
+    "192400": "20210322000722",  # 쿠쿠홀딩스: 가전(쿠쿠전자) 자회사 지주
+    "900310": "20260422000692",  # 컬러레이홀딩스: 진주광택안료 제조
+}
 
 # Amounts of statements not reported in KRW (summary curCd) are left missing (DATA-029);
 # ratios of two amounts in the same currency are kept. A missing curCd counts as KRW.
@@ -198,6 +219,16 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Build point-in-time issued, treasury, and outstanding-share frames "
             "from stock-issuance disclosures."
+        ),
+    )
+    parser.add_argument(
+        "--include-dart-share-counts",
+        action="store_true",
+        help=(
+            "With --include-stock-issuance: add the DART share counts of periodic reports "
+            f"({SHARE_COUNT_FILE}, update_kr_stock_fundamentals.py --share-counts-only) to the "
+            "data.go.kr rows (receipts data.go.kr has with counts keep its rows), and let a total row "
+            "equal to the listed common shares stand for the common row."
         ),
     )
     parser.add_argument(
@@ -359,6 +390,215 @@ def _load_stock_issuance(raw_dir: Path) -> pd.DataFrame:
     return frame
 
 
+def merge_share_count_sources(data_go: pd.DataFrame, dart: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, object]]:
+    """data.go.kr rows plus DART rows (structured, or report body) of receipts data.go.kr does not have.
+
+    Both serve a report's latest correction under the same receipt number, so a receipt in both is
+    one filing; its data.go.kr rows are kept, unless they have no counts at all, and the receipts
+    whose counts differ are counted.
+    """
+    dart = dart.copy()
+    for column in dart.columns:
+        dart[column] = dart[column].fillna("").astype(str).str.strip()
+    dart = merge_dart_sources(dart)
+    classes = data_go[~data_go["dataSno"].isin({"101", "102"})]
+    with_counts = set(classes.loc[classes["maxIssuStckTcnt"].astype(str).str.len().gt(0), "rcptNo"])
+    shared = with_counts & set(dart["rcptNo"])
+    values = ["dataSno", "maxIssuStckTcnt", "trsstcCnt", "otsstcCnt"]
+
+    def counts(frame: pd.DataFrame) -> pd.Series:
+        rows = frame[frame["rcptNo"].isin(shared) & ~frame["dataSno"].isin({"101", "102"})]
+        return rows.groupby("rcptNo")[values[1:]].apply(lambda g: tuple(sorted(map(tuple, g.to_numpy()))))
+
+    differing = int((counts(data_go).reindex(sorted(shared)) != counts(dart).reindex(sorted(shared))).sum())
+    added = dart[~dart["rcptNo"].isin(shared)]
+    kept = data_go[~data_go["rcptNo"].isin(set(added["rcptNo"]))]
+    merged = pd.concat([kept, added.reindex(columns=data_go.columns, fill_value="")], ignore_index=True)
+    return merged, {
+        "dart_rows": int(len(dart)),
+        "dart_receipts": int(dart["rcptNo"].nunique()),
+        "receipts_in_both": len(shared),
+        "receipts_in_both_with_different_counts": differing,
+        "dart_receipts_added": int(added["rcptNo"].nunique()),
+        "document_receipts_added": int(added.loc[added.get("source", pd.Series("", index=added.index)).eq("document"),
+                                                 "rcptNo"].nunique()),
+    }
+
+
+def _canonical_outstanding(
+    issued: pd.Series, raw_treasury: pd.Series, raw_outstanding: pd.Series
+) -> tuple[pd.Series, pd.Series]:
+    """Outstanding shares of share-count rows and whether the row supports them.
+
+    Valid when treasury and outstanding both agree with the issued count, or one of them is
+    given and lies within it; otherwise the outstanding count is missing.
+    """
+    both_consistent = (
+        issued.gt(0.0)
+        & raw_treasury.notna()
+        & raw_outstanding.notna()
+        & raw_treasury.between(0.0, issued)
+        & raw_outstanding.between(0.0, issued)
+        & (issued - raw_treasury).eq(raw_outstanding)
+    )
+    outstanding_only = (
+        issued.gt(0.0)
+        & raw_treasury.isna()
+        & raw_outstanding.notna()
+        & raw_outstanding.between(0.0, issued)
+    )
+    treasury_only = (
+        issued.gt(0.0)
+        & raw_treasury.notna()
+        & raw_outstanding.isna()
+        & raw_treasury.between(0.0, issued)
+    )
+    outstanding = pd.Series(np.nan, index=issued.index, dtype="float64")
+    outstanding.loc[both_consistent | outstanding_only] = raw_outstanding.loc[both_consistent | outstanding_only]
+    outstanding.loc[treasury_only] = issued.loc[treasury_only] - raw_treasury.loc[treasury_only]
+    return outstanding, both_consistent | outstanding_only | treasury_only
+
+
+def preferred_common_code(code: str) -> str:
+    """The common share of a preferred listing: same first five characters, last one "0".
+
+    Holds for every preferred code in marcap 2014-01-02..2026-12-24 (169, including 00088K-style
+    codes) and for every ISIN in krx_isin_map, whose company part is the first five characters.
+    """
+    return f"{code[:5]}0"
+
+
+def _preferred_issuance_events(rows: pd.DataFrame, marcap: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Outstanding-share ratio of listed preferred shares from DART share-count rows.
+
+    DART files the preferred row under the common share's code, so a row is placed by its
+    issued count on the statement trade date: equal to one listed preferred code of the
+    company -> that code; else equal to the sum over the company's preferred codes not placed
+    in the same filing (two or more) -> each of them gets the combined ratio, which splits
+    the combined treasury shares in proportion to listed shares. A code with two rows of
+    different ratios in one filing is left out. Codes no row fits have no event; the company
+    frame then adds their listed value without deducting treasury shares and marks it.
+    rows: stock_code (common), rcptNo, stacDt, statement_trade_date, fundamental_issued_shares,
+    trsstcCnt, otsstcCnt. marcap: Date, Code, Stocks.
+    """
+    columns = ["activation_date", "stock_code", "rcptNo", "statement_date", "preferred_outstanding_share_ratio",
+               "preferred_outstanding_share_available"]
+    preferred = marcap[marcap["Code"].ne(marcap["Code"].map(preferred_common_code))].copy()
+    preferred["common"] = preferred["Code"].map(preferred_common_code)
+    rows = rows[rows["fundamental_issued_shares"].gt(0.0)].copy()
+    outstanding, valid = _canonical_outstanding(
+        rows["fundamental_issued_shares"], _to_number(rows["trsstcCnt"]), _to_number(rows["otsstcCnt"]))
+    rows["ratio"] = outstanding.div(rows["fundamental_issued_shares"]).where(valid)
+    rows["valid"] = valid.astype("float64")
+    listed = rows[["stock_code", "rcptNo", "stacDt", "statement_trade_date"]].drop_duplicates().merge(
+        preferred, left_on=["statement_trade_date", "stock_code"], right_on=["Date", "common"])
+    filing = ["stock_code", "rcptNo", "stacDt"]
+    single = rows.merge(listed, left_on=[*filing, "fundamental_issued_shares"], right_on=[*filing, "Stocks"])
+    single = single.groupby([*filing, "Code"], as_index=False).agg(
+        ratio=("ratio", "first"), valid=("valid", "first"), n_ratio=("ratio", "nunique"), n_valid=("valid", "nunique"))
+    single = single[single["n_ratio"].le(1) & single["n_valid"].eq(1)]
+    rest = listed.merge(single[[*filing, "Code"]], on=[*filing, "Code"], how="left", indicator=True)
+    rest = rest[rest["_merge"].eq("left_only")]
+    totals = rest.groupby(filing, as_index=False).agg(total=("Stocks", "sum"), n_codes=("Code", "size"))
+    totals = totals[totals["n_codes"].ge(2)]
+    combined = rows.merge(totals, left_on=[*filing, "fundamental_issued_shares"], right_on=[*filing, "total"])
+    combined = combined.groupby(filing, as_index=False).agg(
+        ratio=("ratio", "first"), valid=("valid", "first"), n_ratio=("ratio", "nunique"), n_valid=("valid", "nunique"))
+    combined = combined[combined["n_ratio"].le(1) & combined["n_valid"].eq(1)]
+    combined = combined.merge(rest[[*filing, "Code"]], on=filing)
+    placed = pd.concat([single.assign(rule="single"), combined.assign(rule="combined")], ignore_index=True)
+    report_date = pd.to_datetime(placed["rcptNo"].str.slice(0, 8), format="%Y%m%d", errors="coerce")
+    placed = placed.assign(activation_date=report_date + pd.Timedelta(days=1)).dropna(subset=["activation_date"])
+    placed = placed.sort_values(["activation_date", "Code", "stacDt", "rcptNo"]).drop_duplicates(
+        ["activation_date", "Code"], keep="last")
+    events = placed.rename(columns={"Code": "stock_code_preferred"})
+    events = pd.DataFrame({
+        "activation_date": events["activation_date"],
+        "stock_code": events["stock_code_preferred"],
+        "rcptNo": events["rcptNo"],
+        "statement_date": pd.to_datetime(events["stacDt"], format="%Y%m%d", errors="coerce"),
+        "preferred_outstanding_share_ratio": events["ratio"],
+        "preferred_outstanding_share_available": events["valid"],
+    }, columns=columns)
+    filings_with_listed = listed[filing].drop_duplicates()
+    placed_filings = placed[filing].drop_duplicates()
+    diagnostics = {
+        "filings_with_listed_preferred": int(len(filings_with_listed)),
+        "filing_codes_with_listed_preferred": int(len(listed)),
+        "placed_single": int(placed["rule"].eq("single").sum()),
+        "placed_combined": int(placed["rule"].eq("combined").sum()),
+        "placed_without_valid_outstanding": int(placed["valid"].eq(0.0).sum()),
+        "filings_with_no_placed_code": int(len(filings_with_listed) - len(
+            filings_with_listed.merge(placed_filings, on=filing))),
+    }
+    return events.reset_index(drop=True), diagnostics
+
+
+def company_outstanding_market_cap(
+    common_outstanding_market_cap: pd.DataFrame,
+    market_cap: pd.DataFrame,
+    preferred_ratio: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Common outstanding market cap plus the company's listed preferred shares net of treasury.
+
+    A preferred code with a listed market cap but no known outstanding ratio adds its full listed
+    value; the second frame is 1.0 where every listed preferred code of the company had a ratio
+    (or there is none) and 0.0 where at least one did not. Both follow the common frame's blanks.
+    All frames share index; preferred_ratio has the preferred columns.
+    """
+    common = common_outstanding_market_cap
+    known = pd.DataFrame(1.0, index=common.index, columns=common.columns)
+    total = common.copy()
+    preferred_codes = [code for code in market_cap.columns
+                       if code != preferred_common_code(code) and preferred_common_code(code) in common.columns]
+    for code in preferred_codes:
+        listed = market_cap[code].where(market_cap[code].gt(0.0))
+        ratio = preferred_ratio[code] if code in preferred_ratio.columns else pd.Series(np.nan, index=common.index)
+        value = listed.mul(ratio.fillna(1.0))
+        parent = preferred_common_code(code)
+        total[parent] = total[parent].add(value.fillna(0.0))
+        known.loc[listed.notna() & ratio.isna(), parent] = 0.0
+    return total, known.where(common.notna())
+
+
+def _total_row_fallback(*, stock_issuance: pd.DataFrame, selected: pd.DataFrame, matched: pd.DataFrame,
+                        match_count: pd.Series, corp_to_stock: dict[str, str], calendar: pd.DatetimeIndex,
+                        marcap: pd.DataFrame, market_columns: pd.Index,
+                        group_keys: list[str]) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Selected common rows with total rows put in where they stand for the common shares."""
+    totals = stock_issuance[stock_issuance["dataSno"].eq("101")].copy()
+    direct = totals["stckItmsCd"].where(totals["stckItmsCd"].str.len().eq(6), "")
+    fallback = totals["corpSeNo"].map(corp_to_stock).fillna("")
+    totals["stock_code"] = direct.where(direct.ne(""), fallback).map(
+        lambda value: _normalize_code(value) if str(value).strip() else "")
+    totals["statement_date"] = pd.to_datetime(totals["stacDt"], format="%Y%m%d", errors="coerce")
+    positions = calendar.searchsorted(totals["statement_date"], side="right") - 1
+    keep = (positions >= 0) & totals["statement_date"].notna() & totals["stock_code"].isin(market_columns)
+    totals = totals[keep].copy()
+    totals["statement_trade_date"] = calendar[positions[keep]]
+    totals["fundamental_issued_shares"] = _to_number(totals["maxIssuStckTcnt"])
+    totals = totals.merge(marcap, left_on=["statement_trade_date", "stock_code"], right_on=["Date", "Code"],
+                          how="inner", validate="many_to_one")
+    totals = totals[totals["fundamental_issued_shares"].eq(totals["Stocks"])].drop_duplicates(group_keys)
+    _, total_valid = _canonical_outstanding(
+        totals["fundamental_issued_shares"], _to_number(totals["trsstcCnt"]), _to_number(totals["otsstcCnt"]))
+    _, selected_valid = _canonical_outstanding(
+        selected["fundamental_issued_shares"], _to_number(selected["trsstcCnt"]), _to_number(selected["otsstcCnt"]))
+    key = lambda frame: pd.MultiIndex.from_frame(frame[group_keys].astype(str))
+    no_match = set(key(matched[match_count.eq(0)]))
+    invalid = set(key(selected[~selected_valid.to_numpy()]))
+    total_keys = key(totals)
+    use_unmatched = totals[total_keys.isin(no_match)]
+    use_invalid = totals[total_keys.isin(invalid) & total_valid.to_numpy()]
+    replaced = set(key(use_invalid))
+    kept = selected[~key(selected).isin(replaced)]
+    added = pd.concat([use_unmatched, use_invalid], ignore_index=True).reindex(columns=selected.columns)
+    added["share_count_match"] = True
+    diagnostics = {"used_where_no_class_row_matched": int(len(use_unmatched)),
+                   "used_where_class_counts_disagree": int(len(use_invalid))}
+    return pd.concat([kept, added], ignore_index=True), diagnostics
+
+
 def _build_stock_issuance_events(
     *,
     stock_issuance: pd.DataFrame,
@@ -366,7 +606,15 @@ def _build_stock_issuance_events(
     raw_dir: Path,
     index: pd.DatetimeIndex,
     market_columns: pd.Index,
-) -> tuple[pd.DataFrame, dict[str, object]]:
+    total_row_fallback: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object]]:
+    """Common-share events, preferred-share outstanding-ratio events and diagnostics.
+
+    total_row_fallback: when the total row (dataSno 101) of a receipt has an issued count equal to
+    the listed common shares, every share of the receipt is common, so the total row stands for
+    the common row where no class row matched (rows split by voting right, e.g. 002270) or the
+    matched row's treasury and outstanding counts disagree (e.g. 011170 2016.03).
+    """
     required = {
         "corpSeNo",
         "bizYear",
@@ -466,39 +714,16 @@ def _build_stock_issuance_events(
     selected = matched[
         matched["share_count_match"] & match_count.eq(1)
     ].copy()
+    total_row_diagnostics: dict[str, int] | None = None
+    if total_row_fallback:
+        selected, total_row_diagnostics = _total_row_fallback(
+            stock_issuance=stock_issuance, selected=selected, matched=matched, match_count=match_count,
+            corp_to_stock=corp_to_stock, calendar=calendar, marcap=marcap, market_columns=market_columns,
+            group_keys=group_keys)
 
-    raw_treasury = _to_number(selected["trsstcCnt"])
-    raw_outstanding = _to_number(selected["otsstcCnt"])
     issued = selected["fundamental_issued_shares"]
-    both_consistent = (
-        issued.gt(0.0)
-        & raw_treasury.notna()
-        & raw_outstanding.notna()
-        & raw_treasury.between(0.0, issued)
-        & raw_outstanding.between(0.0, issued)
-        & (issued - raw_treasury).eq(raw_outstanding)
-    )
-    outstanding_only = (
-        issued.gt(0.0)
-        & raw_treasury.isna()
-        & raw_outstanding.notna()
-        & raw_outstanding.between(0.0, issued)
-    )
-    treasury_only = (
-        issued.gt(0.0)
-        & raw_treasury.notna()
-        & raw_outstanding.isna()
-        & raw_treasury.between(0.0, issued)
-    )
-    outstanding_valid = both_consistent | outstanding_only | treasury_only
-    canonical_outstanding = pd.Series(
-        np.nan, index=selected.index, dtype="float64"
-    )
-    canonical_outstanding.loc[both_consistent | outstanding_only] = (
-        raw_outstanding.loc[both_consistent | outstanding_only]
-    )
-    canonical_outstanding.loc[treasury_only] = (
-        issued.loc[treasury_only] - raw_treasury.loc[treasury_only]
+    canonical_outstanding, outstanding_valid = _canonical_outstanding(
+        issued, _to_number(selected["trsstcCnt"]), _to_number(selected["otsstcCnt"])
     )
     canonical_treasury = issued - canonical_outstanding
 
@@ -566,7 +791,11 @@ def _build_stock_issuance_events(
         .where(lambda frame: frame.notna(), None)
         .to_dict("records"),
     }
-    return selected, diagnostics
+    if total_row_diagnostics is not None:
+        diagnostics["total_row_fallback"] = total_row_diagnostics
+    preferred_events, diagnostics["preferred"] = _preferred_issuance_events(
+        candidate_events, marcap[marcap["Code"].isin(market_columns)])
+    return selected, preferred_events, diagnostics
 
 
 def _load_stock_dividends(raw_dir: Path) -> pd.DataFrame:
@@ -1305,8 +1534,14 @@ def _financial_sector_flag(
     *,
     index: pd.DatetimeIndex,
     columns: pd.Index,
+    market_code: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
     """1.0 for banks, insurers, securities firms, other financial companies and REITs.
+
+    With market_code (point-in-time, 1 = KOSPI): on KOSPI dates an other-finance label needs a
+    financial OpenDART code (FINANCIAL_KSIC_PREFIXES). CHECKED_NON_FINANCIAL_649 companies are
+    non-financial on every date. A preferred line without its own corp-map row takes the code and
+    name of its common share (first five characters + "0").
 
     The industry is the latest KRX snapshot on or before each date (industry_id). A
     company labelled other-finance (기타금융, KOSDAQ 금융) is not financial when its
@@ -1324,6 +1559,12 @@ def _financial_sector_flag(
     ).set_index("stock_code")
     corp_name = names["corp_name"].reindex(columns).fillna("").astype(str)
     induty = names["induty_code"].reindex(columns).fillna("").astype(str).str.strip()
+    common = pd.Index([preferred_common_code(code) for code in columns])
+    if market_code is not None:
+        common_name = names["corp_name"].reindex(common).fillna("").astype(str).to_numpy()
+        common_induty = names["induty_code"].reindex(common).fillna("").astype(str).str.strip().to_numpy()
+        corp_name = corp_name.where(corp_name.ne(""), common_name)
+        induty = induty.where(induty.ne(""), common_induty)
     reit = corp_name.str.contains(REIT_NAME, regex=False)
     non_financial_holding = induty.eq(HOLDING_COMPANY_KSIC) & ~corp_name.str.contains(
         FINANCIAL_HOLDING_NAME, regex=False
@@ -1334,6 +1575,13 @@ def _financial_sector_flag(
     other_ids = [float(key) for key, label in industry_labels.items() if label in OTHER_FINANCE_INDUSTRIES]
     financial = ids.isin(financial_ids).to_numpy()
     other = ids.isin(other_ids).to_numpy() & ~non_financial_holding.to_numpy()[None, :]
+    other_before = other
+    checked = pd.Series(common.isin(list(CHECKED_NON_FINANCIAL_649)), index=columns)
+    kospi = None
+    if market_code is not None:
+        kospi = market_code.reindex(index=index, columns=columns).eq(KOSPI_MARKET_CODE).to_numpy()
+        operating_code = induty.ne("") & ~induty.str[:2].isin(FINANCIAL_KSIC_PREFIXES)
+        other = other & ~checked.to_numpy()[None, :] & ~(kospi & operating_code.to_numpy()[None, :])
     flag = financial | other | reit.to_numpy()[None, :]
     frame = pd.DataFrame(flag.astype("float32"), index=index, columns=columns)
 
@@ -1344,6 +1592,8 @@ def _financial_sector_flag(
             "KRX industry 은행/보험/증권, or 기타금융/금융 unless OpenDART KSIC "
             f"{HOLDING_COMPANY_KSIC} without '{FINANCIAL_HOLDING_NAME}' in the name; "
             f"REITs ('{REIT_NAME}' in the name) on every date; KSIC is the current profile"
+            + ("; on KOSPI dates other finance needs KSIC 64-66, checked 649 holding companies are non-financial"
+               if market_code is not None else "")
         ),
         "flagged_codes_any_date": int(frame.any().sum()),
         "flagged_codes_last_date": int(last.sum()),
@@ -1353,6 +1603,15 @@ def _financial_sector_flag(
             (pd.Series(ids.isin(other_ids).to_numpy().any(axis=0), index=columns) & induty.eq("")).sum()
         ),
     }
+    if kospi is not None:
+        cleared = pd.Series((other_before & ~other).any(axis=0), index=columns)
+        unchecked_649 = pd.Series((other & kospi).any(axis=0), index=columns) & induty.eq("649")
+        diagnostics["other_finance_codes_cleared"] = int(cleared.sum())
+        diagnostics["checked_non_financial_649_codes"] = int((checked & cleared).sum())
+        # Shown so that a new KOSPI holding company coded 649 is noticed and read (DATA-046).
+        diagnostics["kospi_other_finance_649_unchecked"] = {
+            code: corp_name[code] for code in columns[unchecked_649.to_numpy()]
+        }
     return frame, diagnostics
 
 
@@ -2176,7 +2435,9 @@ def _annual_fact_values(
         raise RuntimeError("annual events need a unique index to attach fact items")
     facts = load_annual_facts(facts_dir, fact_tags_needed(fact_items))
     aggregated, short = _sub_annual_flags(events["corp_code"], events["basDt"], disclosures)
-    split_rows = prior_xbrl_rows = calc_pairs = equity_split_rows = None
+    split_rows = prior_xbrl_rows = calc_pairs = equity_split_rows = total_rows = None
+    if {OWNERS_EQUITY_TAG, OWNERS_NET_INCOME_TAG} & set(fact_items.values()):
+        total_rows = load_total_rows(facts_dir)
     if OWNERS_EQUITY_TAG in fact_items.values():
         equity_split_rows = load_annual_split_rows(facts_dir, sheets=EQUITY_SPLIT_SHEETS)
     if OWNERS_NET_INCOME_TAG in fact_items.values():
@@ -2193,18 +2454,31 @@ def _annual_fact_values(
         prior_xbrl_rows=prior_xbrl_rows,
         calc_pairs=calc_pairs,
         equity_split_rows=equity_split_rows,
+        filing_versions=annual_filing_versions(disclosures),
+        total_rows=total_rows,
     )
     diagnostics["facts_dir"] = str(facts_dir)
     return values, diagnostics
 
 
+def share_count_frame(writer: FrameWriter, events: pd.DataFrame, value_column: str, dtype: str) -> pd.DataFrame:
+    """Daily share-count values. A late correction of an older statement date does not replace a newer
+    one already known (Hyundai Motor's 2022 report corrected on 2024-03-14 replaced its 2023 counts until
+    2025-03-12 before this)."""
+    return writer.wide(events, value_column, dtype=dtype, period_column="statement_date")
+
+
 def _write_stock_issuance_frames(
-    writer: FrameWriter, source_cache_dir: Path, stock_issuance_events: pd.DataFrame, annual_events: pd.DataFrame
+    writer: FrameWriter,
+    source_cache_dir: Path,
+    stock_issuance_events: pd.DataFrame,
+    preferred_issuance_events: pd.DataFrame,
+    annual_events: pd.DataFrame,
 ) -> dict[str, object]:
     """Share counts, outstanding market cap and net share supply. Returns the net-supply diagnostics."""
     index, columns = writer.index, writer.columns
     available_column = "fundamental_outstanding_share_available"
-    outstanding_available = writer.wide(stock_issuance_events, available_column, dtype="float32")
+    outstanding_available = share_count_frame(writer, stock_issuance_events, available_column, "float32")
     writer.save(available_column, outstanding_available)
 
     dependent_columns = {
@@ -2217,7 +2491,7 @@ def _write_stock_issuance_frames(
     for value_column, dtype in STOCK_ISSUANCE_EVENT_COLUMNS.items():
         if value_column == available_column:
             continue
-        frame = writer.wide(stock_issuance_events, value_column, dtype=dtype)
+        frame = share_count_frame(writer, stock_issuance_events, value_column, dtype)
         if value_column in dependent_columns:
             frame = frame.where(outstanding_available.eq(1.0))
         writer.save(value_column, frame)
@@ -2227,7 +2501,18 @@ def _write_stock_issuance_frames(
         raise RuntimeError("Outstanding-share ratio frame was not generated")
 
     market_cap = _read_cache_frame(source_cache_dir, "market_cap").reindex(index=index, columns=columns)
-    writer.save("fundamental_outstanding_market_cap", market_cap.mul(outstanding_ratio.astype("float64")))
+    common_outstanding_market_cap = market_cap.mul(outstanding_ratio.astype("float64"))
+    writer.save("fundamental_outstanding_market_cap", common_outstanding_market_cap)
+    # Owners' equity and net income cover preferred shareholders too, so value ratios divide by
+    # the company's common and preferred shares net of treasury (BM/EP). A newer filing that does
+    # not support the ratio clears the older one, as for common shares.
+    preferred_ratio = share_count_frame(writer, preferred_issuance_events, "preferred_outstanding_share_ratio", "float64")
+    preferred_ratio = preferred_ratio.where(
+        share_count_frame(writer, preferred_issuance_events, "preferred_outstanding_share_available", "float32").eq(1.0))
+    writer.save("fundamental_preferred_outstanding_share_ratio", preferred_ratio)
+    company, known = company_outstanding_market_cap(common_outstanding_market_cap, market_cap, preferred_ratio)
+    writer.save("fundamental_company_outstanding_market_cap", company)
+    writer.save("fundamental_company_preferred_treasury_known", known.astype("float32"))
 
     trade_price = _read_cache_frame(source_cache_dir, "trade_price").reindex(index=index, columns=columns)
     split_adjusted_issued_shares = (
@@ -2278,6 +2563,10 @@ def _quarterly_fact_inputs(facts_dir: Path, fact_items: dict[str, str]) -> dict[
         "facts": load_annual_facts(facts_dir, fact_tags_needed(fact_items), QUARTERLY_FACT_REPORTS),
         "items": fact_items,
     }
+    if {OWNERS_EQUITY_TAG, OWNERS_NET_INCOME_TAG} & set(fact_items.values()):
+        inputs["total_rows"] = load_total_rows(facts_dir, QUARTERLY_FACT_REPORTS)
+    if OWNERS_NET_INCOME_TAG in fact_items.values():
+        inputs["total_rows_prior"] = load_total_rows(facts_dir, QUARTERLY_FACT_REPORTS, "value_prior")
     if OWNERS_EQUITY_TAG in fact_items.values():
         inputs["equity_split_rows"] = load_annual_split_rows(
             facts_dir, QUARTERLY_FACT_REPORTS, sheets=EQUITY_SPLIT_SHEETS
@@ -2350,10 +2639,19 @@ def main() -> int:
     listing = {"corp_map": corp_map, "raw_dir": raw_dir, "index": index, "market_columns": columns}
     stock_issuance_events: pd.DataFrame | None = None
     stock_issuance_diagnostics: dict[str, object] | None = None
+    if args.include_dart_share_counts and not args.include_stock_issuance:
+        raise ValueError("--include-dart-share-counts needs --include-stock-issuance")
     if args.include_stock_issuance:
-        stock_issuance_events, stock_issuance_diagnostics = _build_stock_issuance_events(
-            stock_issuance=_load_stock_issuance(raw_dir), **listing
+        stock_issuance = _load_stock_issuance(raw_dir)
+        share_count_merge = None
+        if args.include_dart_share_counts:
+            stock_issuance, share_count_merge = merge_share_count_sources(
+                stock_issuance, pd.read_parquet(_required_path(raw_dir / SHARE_COUNT_FILE)))
+        stock_issuance_events, preferred_issuance_events, stock_issuance_diagnostics = _build_stock_issuance_events(
+            stock_issuance=stock_issuance, total_row_fallback=bool(args.include_dart_share_counts), **listing
         )
+        if share_count_merge is not None:
+            stock_issuance_diagnostics["dart_share_counts"] = share_count_merge
         if stock_issuance_events.empty:
             raise ValueError("No point-in-time stock-issuance events matched the source-cache universe")
     dividend_payment_rows: pd.DataFrame | None = None
@@ -2373,7 +2671,8 @@ def main() -> int:
             _required_path(source_cache_dir / "industry_labels.json").read_text(encoding="utf-8")
         )
         financial_flag, diagnostics["financial_sector_flag"] = _financial_sector_flag(
-            corp_map, _read_cache_frame(source_cache_dir, "industry_id"), industry_labels, index=index, columns=columns
+            corp_map, _read_cache_frame(source_cache_dir, "industry_id"), industry_labels, index=index, columns=columns,
+            market_code=_read_cache_frame(source_cache_dir, "market_code"),
         )
         writer.save(Path(FINANCIAL_SECTOR_FLAG_FILE).stem, financial_flag)
     value_columns = list(DEFAULT_EVENT_COLUMNS)
@@ -2385,7 +2684,7 @@ def main() -> int:
         writer.save(value_column, writer.latest(events, value_column, period_column="basDt", dtype="float64"))
     if stock_issuance_events is not None:
         stock_issuance_diagnostics["latest_fiscal_year"] = _write_stock_issuance_frames(
-            writer, source_cache_dir, stock_issuance_events, events)
+            writer, source_cache_dir, stock_issuance_events, preferred_issuance_events, events)
     if args.include_dividends:
         dividend_diagnostics["latest_fiscal_year"] = _write_dividend_frames(
             writer, dividend_events, dividend_payment_rows, dividend_covered_codes, events)

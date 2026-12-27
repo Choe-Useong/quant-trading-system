@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Print the Upbit account balance (reads the account only)."""
 from __future__ import annotations
 
 import base64

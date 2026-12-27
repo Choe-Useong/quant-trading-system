@@ -1,0 +1,99 @@
+"""Run index_check.sql on the exported KR stock tables and compare with an index computed in Python.
+
+The tables come from scripts/kr_stocks/export_kr_query_tables.py. Everything stays in memory (SQLite).
+With --quarterly and --company-cap the value index is checked: value_check.sql runs between
+sections 6 and 7 of index_check.sql, so the cap and index sections are the same text.
+"""
+import argparse
+import json
+import sqlite3
+from pathlib import Path
+
+import pandas as pd
+
+COLUMNS = ["date", "stock_code", "name", "market", "market_cap", "total_return_close", "volume", "common_share"]
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--daily-dir", required=True, help="Folder with daily_YYYY.parquet")
+    p.add_argument("--config", required=True, help="Index config (its excluded_markets are left out)")
+    p.add_argument("--end", required=True, help="Last day, e.g. 2026-12-22")
+    p.add_argument("--compare", required=True, help="CSV of the Python index: date in the first column")
+    p.add_argument("--column", required=True, help="Column of that CSV")
+    p.add_argument("--show", help="Reset day whose first members are printed; default: the last one")
+    p.add_argument("--quarterly", help="Value index: fundamentals_quarterly.parquet from the same export")
+    p.add_argument("--company-cap", help="Value index: fundamental_company_outstanding_market_cap.parquet of the cache")
+    p.add_argument("--weights-out", help="Write the weights table (reset_day, stock_code, weight) to this CSV")
+    args = p.parse_args()
+    value = args.quarterly is not None
+    if value != (args.company_cap is not None):
+        p.error("--quarterly and --company-cap go together")
+
+    config = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE excluded (stock_code TEXT)")
+    db.executemany("INSERT INTO excluded VALUES (?)",
+                   [(code,) for code in config["universe_spec_template"]["excluded_markets"]])
+
+    files = [f for f in sorted(Path(args.daily_dir).glob("daily_*.parquet")) if f.stem[-4:] <= args.end[:4]]
+    kospi = set()    # stocks that were KOSPI common shares at some time; the others can never enter
+    for f in files:
+        d = pd.read_parquet(f, columns=["stock_code", "market", "common_share"])
+        kospi |= set(d.loc[(d["market"].astype(str) == "KOSPI") & d["common_share"].astype(bool), "stock_code"].astype(str))
+    for f in files:
+        d = pd.read_parquet(f, columns=COLUMNS + (["financial_sector"] if value else []))
+        d = d[d["stock_code"].astype(str).isin(kospi)]
+        d["date"] = pd.to_datetime(d["date"]).dt.strftime("%Y-%m-%d")
+        for column in ("stock_code", "name", "market"):
+            d[column] = d[column].astype(str)
+        d[d["date"] <= args.end].to_sql("daily", db, index=False, if_exists="append")
+    db.execute("CREATE INDEX by_stock ON daily (stock_code, date)")
+    db.execute("CREATE INDEX by_date ON daily (date)")
+    script = Path(__file__).with_name("index_check.sql").read_text(encoding="utf-8")
+    if value:
+        load_value_inputs(db, args.quarterly, args.company_cap, kospi, args.end)
+        head, tail = script.split("\n-- 7.", 1)
+        script = head + "\n" + Path(__file__).with_name("value_check.sql").read_text(encoding="utf-8") + "\n-- 7." + tail
+    db.executescript(script)
+    if args.weights_out:
+        pd.read_sql("SELECT reset_day, stock_code, name, weight FROM weights ORDER BY reset_day, size_rank",
+                    db).to_csv(args.weights_out, index=False, encoding="utf-8-sig")
+
+    print(pd.read_sql("SELECT * FROM data_check", db).to_string(index=False))
+    print(pd.read_sql("SELECT COUNT(*) AS resets, MIN(n) AS fewest_stocks, MAX(n) AS most_stocks, "
+                      "MIN(total) AS smallest_sum, MAX(total) AS largest_sum, MAX(largest) AS largest_weight FROM "
+                      "(SELECT COUNT(*) AS n, SUM(weight) AS total, MAX(weight) AS largest FROM weights GROUP BY reset_no)",
+                      db).to_string(index=False))
+    show = args.show or db.execute("SELECT MAX(reset_day) FROM resets").fetchone()[0]
+    print(show, "큰 종목 5개")
+    print(pd.read_sql("SELECT size_rank, name, ROUND(weight * 100, 2) AS weight_pct FROM weights "
+                      "WHERE reset_day = ? ORDER BY size_rank LIMIT 5", db, params=(show,)).to_string(index=False))
+    sql = pd.read_sql("SELECT * FROM index_level ORDER BY date", db, index_col="date")["level"]
+    python = pd.read_csv(args.compare, index_col=0)[args.column]
+    python.index = pd.to_datetime(python.index).strftime("%Y-%m-%d")
+    python = python.reindex(sql.index)
+    print(f"{len(sql)}일  끝값 SQL {sql.iloc[-1]:.4f}  파이썬 {python.iloc[-1]:.4f}  "
+          f"하루라도 가장 큰 차이 {(sql / python - 1).abs().max():.2e}")
+
+
+def load_value_inputs(db: sqlite3.Connection, quarterly_path: str, company_cap_path: str, kospi: set, end: str) -> None:
+    q = pd.read_parquet(quarterly_path, columns=["stock_code", "rcept_no", "available_from", "period_end",
+                                                 "owners_equity", "ttm_owners_net_income", "used_in_cache"])
+    q = q[q["stock_code"].astype(str).isin(kospi) & q["available_from"].notna()].copy()
+    for column in ("stock_code", "rcept_no"):
+        q[column] = q[column].astype(str)
+    for column in ("available_from", "period_end"):
+        q[column] = pd.to_datetime(q[column]).dt.strftime("%Y-%m-%d")
+    q.to_sql("quarterly", db, index=False)
+    db.execute("CREATE INDEX quarterly_by_stock ON quarterly (stock_code, available_from)")
+    cap = pd.read_parquet(company_cap_path)
+    cap = cap.loc[:end, [c for c in cap.columns if c in kospi]]
+    cap.index = pd.to_datetime(cap.index).strftime("%Y-%m-%d")
+    long = cap.rename_axis("date").reset_index().melt(id_vars="date", var_name="stock_code", value_name="company_cap")
+    long.dropna(subset=["company_cap"]).to_sql("company_cap", db, index=False)
+    db.execute("CREATE INDEX company_cap_by_stock ON company_cap (stock_code, date)")
+
+
+if __name__ == "__main__":
+    main()

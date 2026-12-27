@@ -30,6 +30,20 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.storage import replace_file
+from scripts.kr_stocks.dart_share_counts import (  # noqa: E402
+    DOCUMENT_STATUS_COLUMNS,
+    DOCUMENT_STATUS_FILE,
+    DOCUMENT_URL,
+    SHARE_COUNT_FILE,
+    SHARE_COUNT_STATUS_FILE,
+    SHARE_COUNT_URL,
+    STATUS_COLUMNS as SHARE_COUNT_STATUS_COLUMNS,
+    document_share_rows,
+    document_targets,
+    normalize_share_rows,
+    requests_to_make,
+    share_count_targets,
+)
 from scripts.kr_stocks.dart_xbrl import (  # noqa: E402
     ANNUAL_DURATION_DAYS,
     ANNUAL_REPORT_CODE,
@@ -511,6 +525,32 @@ def parse_args() -> argparse.Namespace:
         "--quarterly-only",
         action="store_true",
         help="Download only the quarterly values from the existing raw corp map and disclosures.",
+    )
+    parser.add_argument(
+        "--share-counts-only",
+        action="store_true",
+        help="Download only DART share counts (stockTotqySttus) of periodic reports, from the existing "
+        "raw quarterly values and disclosures. Resumable; stops at --share-count-max-requests.",
+    )
+    parser.add_argument(
+        "--share-count-max-requests",
+        type=int,
+        default=3000,
+        help="DART share-count requests per run. The key is shared with the daily raw update (about "
+        "20,000 requests a day in all), so keep a margin.",
+    )
+    parser.add_argument(
+        "--share-count-documents-only",
+        action="store_true",
+        help="Read the share-count table of report bodies (document.xml) for filings the structured "
+        "DART table does not cover (corrected later, or empty). Needs --share-counts-only rows first.",
+    )
+    parser.add_argument("--share-count-document-max-requests", type=int, default=300,
+                        help="Report-body downloads per run (each is a few MB).")
+    parser.add_argument(
+        "--share-count-priority-codes",
+        default="",
+        help="Comma-separated stock codes, or a text file with one per line, requested first.",
     )
     parser.add_argument("--quarterly-start-year", type=int, default=QUARTERLY_START_YEAR)
     parser.add_argument(
@@ -3190,8 +3230,187 @@ def _run_dividends_only(args: argparse.Namespace, raw_dir: Path) -> int:
     return 0
 
 
+def _priority_codes(value: str) -> set[str]:
+    if not value.strip():
+        return set()
+    path = Path(value)
+    items = path.read_text(encoding="utf-8").split() if path.exists() else value.split(",")
+    return {_normalize_code(item) for item in items if item.strip()}
+
+
+def _update_dart_share_counts(args: argparse.Namespace, raw_dir: Path, dart_key: str) -> dict[str, object]:
+    """Fetch share counts of periodic reports not yet requested (or corrected since), up to the
+    per-run cap. Rows of earlier receipts are kept: each was the version known before its correction."""
+    targets = share_count_targets(
+        _read_existing(_required_raw(raw_dir / QUARTERLY_VALUES_FILE)),
+        _read_existing(_required_raw(raw_dir / DISCLOSURE_FILE), DISCLOSURE_COLUMNS),
+    )
+    status_path, rows_path = raw_dir / SHARE_COUNT_STATUS_FILE, raw_dir / SHARE_COUNT_FILE
+    status = _read_existing(status_path, SHARE_COUNT_STATUS_COLUMNS)
+    todo = requests_to_make(targets, status, _priority_codes(args.share_count_priority_codes))
+    client = _dart_client(args, args.share_count_max_requests)
+    new_status: list[dict] = []
+    new_rows: list[pd.DataFrame] = []
+    stopped = ""
+
+    def save() -> None:
+        keys = ["corp_code", "bsns_year", "reprt_code"]
+        merged = pd.concat([status, pd.DataFrame(new_status, columns=SHARE_COUNT_STATUS_COLUMNS)], ignore_index=True)
+        _atomic_write_parquet(merged.drop_duplicates(keys, keep="last").reset_index(drop=True), status_path)
+        if new_rows:
+            # Read the stored rows again: the report-body mode writes the same file.
+            stored = pd.concat([_read_existing(rows_path), *new_rows], ignore_index=True)
+            stored = stored.drop_duplicates(["rcptNo", "dataSno", "stckIssuTcntClsfNm", "stacDt", "source"], keep="last")
+            _atomic_write_parquet(stored.reset_index(drop=True), rows_path)
+
+    for number, target in enumerate(todo.itertuples(index=False), start=1):
+        if client.request_count >= args.share_count_max_requests:
+            stopped = "per-run cap"
+            break
+        params = {"corp_code": target.corp_code, "bsns_year": target.bsns_year, "reprt_code": target.reprt_code}
+        try:
+            payload = client.get_json(SHARE_COUNT_URL, {"crtfc_key": dart_key, **params})
+        except (RuntimeError, OSError) as exc:  # OSError: URLError/timeout after the retries
+            stopped = f"request error: {str(exc)[:200]}"
+            break
+        code = str(payload.get("status", ""))
+        if code == "020":
+            stopped = "OpenDART daily limit (status 020)"
+            break
+        if code not in {"000", "013"}:
+            # Key, permission or maintenance errors are not answers about this report: stop and
+            # leave the target unrecorded so the next run asks again.
+            stopped = f"OpenDART status {code}: {str(payload.get('message', ''))[:200]}"
+            break
+        items = (payload.get("list") or []) if code == "000" else []
+        result = "ok" if items else "no_data"
+        frame = normalize_share_rows(items, stock_code=target.stock_code, bsns_year=target.bsns_year,
+                                     reprt_code=target.reprt_code)
+        if not frame.empty:
+            new_rows.append(frame)
+        new_status.append({**params, "status": result, "rcept_no": frame["rcptNo"].max() if not frame.empty else "",
+                           "latest_rcept_no": target.latest_rcept_no,
+                           "fetched_at": datetime.now().isoformat(timespec="seconds")})
+        if number % max(int(args.checkpoint_every), 1) == 0:
+            save()
+    save()
+    done = pd.DataFrame(new_status, columns=SHARE_COUNT_STATUS_COLUMNS)
+    return {
+        "targets": int(len(targets)),
+        "to_do_before_run": int(len(todo)),
+        "requested": int(len(done)),
+        "status": {str(k): int(v) for k, v in done["status"].value_counts().items()},
+        "left": int(len(todo) - len(done)),
+        "stopped": stopped,
+        "api_requests": client.request_count,
+    }
+
+
+def _document_text(payload: bytes) -> str:
+    """All XML files of a document.xml zip, decoded (bodies are EUC-KR, some UTF-8)."""
+    parts = []
+    with ZipFile(BytesIO(payload)) as archive:
+        for name in archive.namelist():
+            raw = archive.read(name)
+            for encoding in ("utf-8", "euc-kr", "cp949"):
+                try:
+                    parts.append(raw.decode(encoding))
+                    break
+                except UnicodeDecodeError:
+                    continue
+    return "\n".join(parts)
+
+
+def _update_share_count_documents(args: argparse.Namespace, raw_dir: Path, dart_key: str) -> dict[str, object]:
+    """Parse the share table of report bodies the structured table does not cover, up to the cap."""
+    disclosures = _read_existing(_required_raw(raw_dir / DISCLOSURE_FILE), DISCLOSURE_COLUMNS)
+    versions = pd.concat([annual_filing_versions(disclosures), quarter_filing_versions(disclosures)], ignore_index=True)
+    corp_stock = dict(zip(disclosures["corp_code"], disclosures["stock_code"]))
+    rows_path, status_path = raw_dir / SHARE_COUNT_FILE, raw_dir / DOCUMENT_STATUS_FILE
+    rows = _read_existing(_required_raw(rows_path))
+    targets = document_targets(versions, rows, _read_existing(raw_dir / SHARE_COUNT_STATUS_FILE,
+                                                             SHARE_COUNT_STATUS_COLUMNS), corp_stock)
+    status = _read_existing(status_path, DOCUMENT_STATUS_COLUMNS)
+    todo = targets[~targets["rcept_no"].isin(set(status["rcept_no"]))]
+    priority = _priority_codes(args.share_count_priority_codes)
+    todo = todo.assign(_first=todo["stock_code"].isin(priority)).sort_values(
+        ["_first", "rcept_no"], ascending=[False, False]).drop(columns="_first")
+    client = _dart_client(args, args.share_count_document_max_requests)
+    new_status: list[dict] = []
+    new_rows: list[pd.DataFrame] = []
+    stopped = ""
+
+    def save() -> None:
+        merged = pd.concat([status, pd.DataFrame(new_status, columns=DOCUMENT_STATUS_COLUMNS)], ignore_index=True)
+        _atomic_write_parquet(merged.drop_duplicates("rcept_no", keep="last").reset_index(drop=True), status_path)
+        if new_rows:
+            stored = pd.concat([_read_existing(rows_path), *new_rows], ignore_index=True)
+            stored = stored.drop_duplicates(["rcptNo", "dataSno", "stckIssuTcntClsfNm", "stacDt", "source"], keep="last")
+            _atomic_write_parquet(stored.reset_index(drop=True), rows_path)
+
+    for number, target in enumerate(todo.itertuples(index=False), start=1):
+        if client.request_count >= args.share_count_document_max_requests:
+            stopped = "per-run cap"
+            break
+        try:
+            payload = client.get_bytes(DOCUMENT_URL, {"crtfc_key": dart_key, "rcept_no": target.rcept_no})
+        except (RuntimeError, OSError) as exc:  # OSError: URLError/timeout after the retries
+            stopped = f"request error: {str(exc)[:200]}"
+            break
+        if payload[:2] != b"PK":
+            code = _dart_payload_status(payload)  # JSON or XML status reply
+            if code in {"013", "014"}:  # no such document: a lasting answer
+                new_status.append({"rcept_no": target.rcept_no, "status": "no_document", "classes": "",
+                                   "fetched_at": datetime.now().isoformat(timespec="seconds")})
+                continue
+            stopped = ("OpenDART daily limit (status 020)" if code == "020"
+                       else f"OpenDART status {code or 'unknown'}")
+            break
+        try:
+            text = _document_text(payload)
+        except Exception:  # noqa: BLE001 - a broken archive is left unrecorded and asked again next run
+            continue
+        frame = document_share_rows(text, rcept_no=target.rcept_no, corp_code=target.corp_code,
+                                    stock_code=target.stock_code, bsns_year=target.bsns_year,
+                                    reprt_code=target.reprt_code, statement_date=target.statement_date)
+        if not frame.empty:
+            new_rows.append(frame)
+        new_status.append({"rcept_no": target.rcept_no, "status": "ok" if not frame.empty else "no_table",
+                           "classes": ",".join(frame["stckIssuTcntClsfNm"]),
+                           "fetched_at": datetime.now().isoformat(timespec="seconds")})
+        if number % max(int(args.checkpoint_every), 1) == 0:
+            save()
+    save()
+    done = pd.DataFrame(new_status, columns=DOCUMENT_STATUS_COLUMNS)
+    return {
+        "targets": int(len(targets)),
+        "to_do_before_run": int(len(todo)),
+        "requested": int(len(done)),
+        "status": {str(k): int(v) for k, v in done["status"].value_counts().items()},
+        "left": int(len(todo) - len(done)),
+        "stopped": stopped,
+        "api_requests": client.request_count,
+    }
+
+
+def _run_share_count_documents_only(args: argparse.Namespace, raw_dir: Path) -> int:
+    _print_limits("OpenDART documents", args.dart_max_requests_per_minute, args.share_count_document_max_requests)
+    stats = _update_share_count_documents(args, raw_dir, _required_env("OPENDART_API_KEY"))
+    print("share_count_documents:", stats)
+    return 0
+
+
+def _run_share_counts_only(args: argparse.Namespace, raw_dir: Path) -> int:
+    _print_limits("OpenDART share counts", args.dart_max_requests_per_minute, args.share_count_max_requests)
+    stats = _update_dart_share_counts(args, raw_dir, _required_env("OPENDART_API_KEY"))
+    print("share_counts:", stats)
+    return 0
+
+
 # Option that refreshes one source and nothing else -> what it runs.
 ONLY_MODES = {
+    "share_counts_only": _run_share_counts_only,
+    "share_count_documents_only": _run_share_count_documents_only,
     "stock_issuance_only": _run_stock_issuance_only,
     "dividends_only": _run_dividends_only,
     "xbrl_versions_only": _run_xbrl_versions_only,
