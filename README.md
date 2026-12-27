@@ -18,7 +18,7 @@
 
 ## 활용 사례
 
-- [지수 개발](notes/portfolio/index/README.md) - 코스피 상위 200 15% 상한 지수와 가치 지수, SQL로 다시 계산해 검증
+- [지수 개발](notes/portfolio/index/README.md) - 코스피 상위 200 상한 지수와 가치 지수, SQL 재계산으로 검증
 - [국내 주식](notes/strategy_examples.md#strategy-kr-stock) - 업종 내 순위 모멘텀, KOSPI 대형주 5종목
 - [미국 ETF](notes/strategy_examples.md#strategy-us-etf) - 업종·국가·금·장기채 17개 ETF 순위 모멘텀
 - [BTC 현물](notes/strategy_examples.md#strategy-btc-spot) - 이동평균과 변동성 조건
@@ -27,6 +27,6 @@
 
 ## 개발
 
-기획과 의사결정은 직접 하고, 코드 작성은 AI 코딩 에이전트에 맡겼습니다. [AI 협업 방식](notes/ai_collaboration.md)
+기획·의사결정은 직접, 코드 작성은 AI 코딩 에이전트 사용. [AI 협업 방식](notes/ai_collaboration.md)
 
 Python, pandas, NumPy, Numba, vectorbt, arch, scikit-learn, LightGBM
