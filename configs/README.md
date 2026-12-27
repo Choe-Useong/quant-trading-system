@@ -7,6 +7,6 @@
 - [BTC 현물](grid_btc_ma_10_120_rolling2y_rv_percentile_cut_wide28_60m_openexec_fee5bp_v2.json) - 이동평균·변동성
 - [국내 주식 팩터](research/factors_kr_stock_v2.json)
 
-파일 이름은 시장, 대상, 지표, 기간, 선정 개수 순서입니다. `rank9_18_skip0123_top5`는 9~18개월 순위, 최근 0~3개월 제외, 상위 5종목입니다.
+파일 이름은 시장, 대상, 지표, 기간, 선정 개수 순서입니다. `rank9_18_skip0123_top5`는 9\~18개월 순위, 최근 0\~3개월 제외, 상위 5종목입니다.
 
 [← 처음으로](../README.md)

@@ -122,7 +122,7 @@ PBO 조합, SPA bootstrap, WF 후보 선정 방식은 바뀌지 않는다.
 
 지연 체결 가격: `scripts/research/build_delayed_open_prices_v2.py --cache <캐시> --minutes 1,5,15`가
 바이낸스 공개 보관소 1분봉으로 `opening_price_m1/_m5/_m15.parquet`(각 봉 h의 h:N 분봉 시가)를 캐시
-달력에 만든다. h:N 분봉이 없으면 h:00~h:N 사이 마지막 1분봉 종가, 그것도 없으면 h:00 시가로 채우고
+달력에 만든다. h:N 분봉이 없으면 h:00\~h:N 사이 마지막 1분봉 종가, 그것도 없으면 h:00 시가로 채우고
 대체 칸 수를 `opening_price_delayed_report.json`에 남긴다. `--dataset markPriceKlines`는 같은 방식의
 `mark_price_m<N>`을 만든다(엔진 옵션은 체결가만 바꾸므로 현재 쓰지 않음). 사용 예:
 `"numba_futures": {..., "execution_price_source": "opening_price_m1"}`. 신호 시각과 수량 계산은 그대로라
@@ -590,7 +590,7 @@ Numba 그리드와 기존 그리드 TPE는 한 번의 실행 안에서 동일한
 공통 가격·펀딩을 한 번 검증해 읽기 전용으로 공유하고 후보별 계좌는 분리한다.
 후보 비중은 생성기에서 받을 때와 작업자에게 제출하기 전에 복사해 고정한다.
 같은 DataFrame을 덮어쓰며 생성하는 입력도 후보별로 독립 평가한다.
-`workers=1`(1~32), `memory_budget_mb=1024`이며 예상 작업 공간이 예산보다 크면 거부한다.
+`workers=1`(1\~32), `memory_budget_mb=1024`이며 예상 작업 공간이 예산보다 크면 거부한다.
 추정 이벤트 수는 `max_records`와 봉수·종목수로 계산한 보수적 상한 중 작은 값을
 사용하며 초기 기록 배열 공간도 포함한다. 작은 작업에서 발생할 수 없는 백만 개
 이벤트 공간을 무조건 예약하지 않는다. `max_records=1000000` 기본 상한 자체는 유지한다.

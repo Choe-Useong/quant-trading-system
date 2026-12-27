@@ -422,11 +422,11 @@ def score(context, ulcer_penalty=0.5):
 
 | SOL 재료 | 탐색 파라미터와 비교 기준 |
 |---|---|
-| `sma_ratio`, `ema_ratio`, `vwma_ratio` | 각 종류의 단기/장기 비율. 단기 5~240봉(간격 1), 장기 20~1440봉(간격 5), 단기 < 장기. 비율 기준 0.975~1.025(간격 0.0025). |
-| `past_return` | 2~1440봉 수익률(간격 2), 기준 -0.10~0.10(간격 0.005). |
-| `smoothed_return` | 2~1440봉 수익률(간격 2)을 EMA 2~48봉(간격 2)으로 평활. 기준은 과거 수익률과 동일. |
-| `realized_vol` | 6~240봉(간격 6), 1봉 수익률의 표준편차. 기준 0.002~0.05(간격 0.002). |
-| `relative_volume` | 직전 6~240봉(간격 6)의 평균 대비 현재 거래량. 기준 0.5~3배(간격 0.1). |
+| `sma_ratio`, `ema_ratio`, `vwma_ratio` | 각 종류의 단기/장기 비율. 단기 5\~240봉(간격 1), 장기 20\~1440봉(간격 5), 단기 < 장기. 비율 기준 0.975\~1.025(간격 0.0025). |
+| `past_return` | 2\~1440봉 수익률(간격 2), 기준 -0.10\~0.10(간격 0.005). |
+| `smoothed_return` | 2\~1440봉 수익률(간격 2)을 EMA 2\~48봉(간격 2)으로 평활. 기준은 과거 수익률과 동일. |
+| `realized_vol` | 6\~240봉(간격 6), 1봉 수익률의 표준편차. 기준 0.002\~0.05(간격 0.002). |
+| `relative_volume` | 직전 6\~240봉(간격 6)의 평균 대비 현재 거래량. 기준 0.5\~3배(간격 0.1). |
 
 EMA는 `ewma` 연산으로 계산하며 별도 지표 두 개로 중복 등록하지 않는다. VWMA는 종가와
 `candle_acc_trade_volume`(기초자산 거래량)을 사용한다. SMA·EMA·VWMA의 기간은 종류별로
@@ -624,7 +624,7 @@ py scripts/research/analyze_cross_section_features_v2.py --source-cache-dir data
 | `--rank-autocorr-lag` | `1`(샘플 행). 피처 순위의 자기상관. 회전율 판단용이며, 매 봉 샘플에서는 1봉 간격이다. |
 | `--save-ic-series` | 끔. 켜면 `feature_ic_series.parquet`(timestamp, subset, horizon, feature, ic, q_spread)를 쓴다. |
 
-`feature_ic_summary.csv`의 기존 열(`n_ic`~`pearson_ic_mean`)은 의미가 같다. `spearman_ic_t`는 단순 평균/표준오차이므로
+`feature_ic_summary.csv`의 기존 열(`n_ic`\~`pearson_ic_mean`)은 의미가 같다. `spearman_ic_t`는 단순 평균/표준오차이므로
 겹치는 레이블과 매 봉 샘플에서는 유의성을 크게 부풀린다. 판단에는 다음 추가 열을 쓴다.
 
 - `spearman_ic_p_boot`, `spearman_ic_ci_low/high`: 블록 부트스트랩 결과.
@@ -643,7 +643,7 @@ py scripts/research/analyze_factor_intersections_v2.py --start 2022-01-01 --vali
 ```
 
 - UTC 날짜 경계는 시작 포함, 끝 제외다. 각 기간 안에서 다음 날 시가 진입과 종료 시가를 모두 관측할 수 있는 신호만 사용한다. `--days 1,3,5`는 보유 일수다.
-- `--signal-hour H`(기본 23, 0~23)는 지표를 읽는 UTC 시각 행이다. 지표 입력 전체를 23−H시간 늦춰 읽으므로 시점 지표는 H시 행 값이고, 기간 합·평균은 H시 행에서 끝나는 24시간 단위로 묶인다. 진입·종료 시가(다음 날 00시), 보유 중 펀딩 지급, 진입·종료 거래 가능 판정은 바뀌지 않는다. 신호일의 거래 가능 여부는 H시 행으로 판단한다.
+- `--signal-hour H`(기본 23, 0\~23)는 지표를 읽는 UTC 시각 행이다. 지표 입력 전체를 23−H시간 늦춰 읽으므로 시점 지표는 H시 행 값이고, 기간 합·평균은 H시 행에서 끝나는 24시간 단위로 묶인다. 진입·종료 시가(다음 날 00시), 보유 중 펀딩 지급, 진입·종료 거래 가능 판정은 바뀌지 않는다. 신호일의 거래 가능 여부는 H시 행으로 판단한다.
   - 기본 23시는 가격 지표가 23시 봉 종가, 즉 00:00까지의 값을 쓰고 같은 00:00 시가에 진입해 실행 여유가 없다. 예: `--signal-hour 22`면 가격 지표는 23:00 종가까지 쓰고 1시간 뒤 진입한다.
   - 롱숏비·OI·상위 트레이더 지표는 수집기(`binance_futures_collector_v2.py`)가 5분 늦춘 시각에 넣으므로, H시 행은 (H−1)시 55분 스냅샷이다.
 - `--factors` 기본 순서는 lsr,oi_change,return,turnover,variance,impact,lsr_change,oi_to_turnover,acceleration,turnover_change,variance_change,impact_change다. 쉼표로 부분 목록을 지정할 때 `--max-active`도 팩터 수 이하로 지정한다. 전체 입력 열은 기본 캐시와 동일해야 한다.
@@ -658,7 +658,7 @@ py scripts/research/analyze_factor_intersections_v2.py --start 2022-01-01 --vali
   - `max_ret`: 최근 `--window`일 안의 매 시각에서 잰 24시간 수익률(`price_t / price_{t−24} − 1`)의 최댓값.
   - `dist_high`: 신호 시각 가격 ÷ 최근 90일(고정) `high_price` 최댓값 − 1. 이 지표를 쓰면 시작일 앞 읽기 구간이 `2 × window + 1`일에서 91일로 늘어난다(`run_factor_survival_v2.py`도 같다).
   - L008 후보 12개(정의 근거: 연구 DB I-ALT-FACTOR-SURVIVAL, L008 절). "하루"는 신호 시각에 끝나는 24시간이고, 90일은 고정이다.
-    - 자기백분위 `turnover_selfpct`·`variance_selfpct`·`impact_selfpct`·`funding_selfpct`: 그날의 `turnover`·`variance`·`impact`·`funding` 값이 같은 종목의 최근 90일(그날 포함) 일별 값 중 차지하는 순위. (더 작은 값 수 + 0.5 × 같은 다른 값 수) ÷ (유한값 수 − 1)로 0~1이다. 유한값이 45개 미만이면 결측이다.
+    - 자기백분위 `turnover_selfpct`·`variance_selfpct`·`impact_selfpct`·`funding_selfpct`: 그날의 `turnover`·`variance`·`impact`·`funding` 값이 같은 종목의 최근 90일(그날 포함) 일별 값 중 차지하는 순위. (더 작은 값 수 + 0.5 × 같은 다른 값 수) ÷ (유한값 수 − 1)로 0\~1이다. 유한값이 45개 미만이면 결측이다.
     - `efficiency`: |`window`일 로그수익| ÷ 같은 `24 × window`시간의 |시간 로그수익| 합. `downside_share`: 같은 시간의 시간 로그수익 제곱합 중 음수 수익 제곱합 비중. 둘 다 분모가 0이거나 시간이 하나라도 비면 결측이다.
     - `drawdown_w`: 최근 `24 × window`시간 종가에서 창 안 누적 최고가 대비 하락률(가격 ÷ 그때까지 최고가 − 1)의 최솟값. 창 밖 가격은 보지 않으며, 시간이 하나라도 비면 결측이다.
     - `turnover_conc`: 최근 `window`일 중 하루 거래대금 최대 ÷ `window`일 거래대금 합.
@@ -679,7 +679,7 @@ py scripts/research/analyze_factor_intersections_v2.py --start 2022-01-01 --vali
 - `--fast` 경로는 code를 float64로 저장하므로 `--ranges`(또는 `--quantiles`) 구간 수와 `--max-active`로 만들 수 있는 가장 큰 code가 2⁵³ 이상이면 실행 전에 거부한다. 예: 16개 지표에 `--ranges nine`과 기본 `--max-active 4`는 거부되고, 16개 지표에 기본 3분위는 허용된다.
 - 기본 BTC 제외, 선택한 팩터가 모두 유효한 거래 가능 종목의 평균동률 백분위로 나눈다. 기본 `--quantiles 3`, `--max-active 4`이며 기존 NumPy 경로는 분위 수의 동시 조건 수 거듭제곱이 1024 이하다. CSV code는 문자열로 읽는다. 0은 미사용이며 등분할은 1부터 낮은 순이다.
 - `--fast`는 Numba와 threadpoolctl을 사용해 비트 교집합으로 계산한다. 기존 등분할에도 사용할 수 있다. `--threads 2`는 Numba·BLAS 스레드 수, `--batch-size 2048`은 조합 묶음 크기, `--chunk-size 16`은 캐시를 읽는 종목 묶음 크기다. 동시 조건 수는 지정한 팩터 수 이하다.
-- 고속 경로의 `--ranges nine`은 등분할 대신 코드 1~4에 하위 10·30·50·70%, 5~8에 상위 70·50·30·10%, 9에 중위 ⅓을 할당한다. 예를 들어 `--ranges 0:0.2,0.6:1`은 하위 20%와 상위 40%다. 최대 9개 구간을 지정 순서대로 쓰며 하한 제외·상한 포함이다. 구간이 겹쳐도 한 조합에서 같은 팩터는 한 번만 쓴다.
+- 고속 경로의 `--ranges nine`은 등분할 대신 코드 1\~4에 하위 10·30·50·70%, 5\~8에 상위 70·50·30·10%, 9에 중위 ⅓을 할당한다. 예를 들어 `--ranges 0:0.2,0.6:1`은 하위 20%와 상위 40%다. 최대 9개 구간을 지정 순서대로 쓰며 하한 제외·상한 포함이다. 구간이 겹쳐도 한 조합에서 같은 팩터는 한 번만 쓴다.
 - 고속 경로의 기본 출력은 전체 탐색 행과 선정 후보 검증 CSV다. `--eligible-only`는 검정 대상 탐색 행만 남기고, `--significant-only`는 그중 전체 보유기간·조합 보정 p≤0.05인 탐색 행만 남긴다. 두 옵션을 함께 주면 후자를 적용한다. 선정한 후보의 검증 결과는 검증 p값과 관계없이 모두 기록한다. `--parquet`은 train.parquet·validation.parquet에 Zstandard 압축으로 기록한다.
 - `--fast --significant-only --parquet`은 매 배치까지 누적한 최대 통계량으로 이미 탈락한 행을 임시 저장에서 제외한다. 검정 대상과 최종 보정은 동일하다. 임시 공간은 보류한 행당 약 96바이트와 배치 헤더, 선정 후보 임시 CSV 등에 사용한다. 배치 크기를 줄이면 작업 배열이 작아지며 전체 메모리 상한은 입력 데이터 크기에도 의존한다.
 - `--significant-only`의 screen_summary.json은 보유시간별로 처리 수, 출현 빈도 미달 → 평균 종목 수 미달 → 통계량 계산 불가 순으로 집계한 탈락 수, 검정 수, 보정 탈락 수, 최종 선정 수를 기록한다. excess_histogram은 검정 대상의 평균 초과수익률 분포로, excess_edges 경계값은 오른쪽 칸에 포함한다. scratch_bytes는 탐색 임시 배열의 크기다. 탈락한 개별 조합의 수치는 settings.json과 동일한 입력으로 저장 제한을 풀고 다시 계산한다.
@@ -692,7 +692,7 @@ py scripts/research/analyze_factor_intersections_v2.py --start 2022-01-01 --vali
 - `--portfolio-side both`는 전수 탐색 시 데이터와 종목 선별을 공유하고 롱·숏 계좌를 독립 평가한다. 거래비용·손익·파산 판정과 상관 중복 제거·상위 후보 선정은 방향별로 처리한다. 결과는 출력 폴더의 `long/`, `short/`에 각각 저장한다. 한쪽의 적격 후보가 없으면 해당 방향의 CSV는 헤더만 남는다. 두 방향을 결합한 계좌 성과는 별도 백테스트로 계산한다.
 - 학습과 검증은 각각 현금으로 시작한다. UTC 23시 신호를 다음 날 시가에 적용하며 마지막 시가 정산이 가능하도록 모든 보유기간에 같은 신호 종료일을 쓴다. 진입 시 거래 가능한 종목을 동일가중하고 최근 h일의 목표를 평균한다. 빈 날은 현금이다. 종목별 목표 절댓값은 평균 후 `--asset-cap`(기본 1, 0 초과 1 이하)으로 제한하며 잔액은 재분배하지 않는다.
 - 전일 수량의 당일 시가 평가액을 계좌 자산으로 나눈 비중과 새 목표의 차이에 편도 `--cost-bps`(기본 7, 0 이상 10000 미만)를 적용한다. 마지막 정산도 포함한다. 매일 재조정하며 관측 펀딩은 진입 시각 제외, 종료 시각 포함이다. 확인된 계약 종료 또는 미확인 계약의 관측 종료 직전 시간봉 시가로 정산한다. 시간봉 내 청산, 미체결, 수량 단위, 미관측 펀딩은 별도 정밀 검증이 필요하다.
-- 학습에서 평균 신호 종목 수와 발생일 비율을 적용하고 보유기간별 일평균 로그수익의 순위로 각 5천 개까지 유지한다. 순위 비율 상위 5천 개에서 이미 채택한 전략과 일별 순수익 상관이 `--corr-limit`(기본 0.7, 0 초과 1 이하) 이상이거나 수익이 상수인 후보를 제외한다. `--top-k`(기본 100, 1~5000)개까지 검증한다. 이 경로는 순위 탐색용이며 p값을 계산하지 않는다.
+- 학습에서 평균 신호 종목 수와 발생일 비율을 적용하고 보유기간별 일평균 로그수익의 순위로 각 5천 개까지 유지한다. 순위 비율 상위 5천 개에서 이미 채택한 전략과 일별 순수익 상관이 `--corr-limit`(기본 0.7, 0 초과 1 이하) 이상이거나 수익이 상수인 후보를 제외한다. `--top-k`(기본 100, 1\~5000)개까지 검증한다. 이 경로는 순위 탐색용이며 p값을 계산하지 않는다.
 - `portfolio_settings.json`에 설정과 학습 집계, `portfolio.csv`에 학습 순위와 동일 후보의 검증값(`v_`)을 저장한다. code는 앞자리 0을 포함한 문자열이다. 수익률과 MDD는 소수, turnover는 일별 매매대금/자산 합, funding은 일별 펀딩 기여율 합, worst_half_log는 부분 반기를 포함한 달력 반기별 평균 로그수익의 최솟값이다. status는 0 정상, 1 보유 중 자료 결측, 2 일별 자산 소진 또는 비정상 수익이다. 학습에서 1·2는 제외하고 검증에서는 상태를 표시한다.
 
 - `maxT_draws.npz`에 탐색(train)과 검증(validation)별 최대 절대 통계량을 무작위 추첨 순서로 저장한다. 검증이 없으면 validation 배열을 생략한다. 기존 기준으로 p값을 재계산할 때는 배열을 정렬해 adjusted_p에 전달한다. 검정 대상 추가 시에는 동일 기간·달력 블록·시드·반복 수·부호표에서 새 후보를 계산하고 정렬 전 반복별 최댓값을 합친다. 탐색 후보가 달라지면 검증 대상도 다시 확인한다.
@@ -710,7 +710,7 @@ py scripts/research/analyze_factor_intersections_v2.py --start 2022-01-01 --vali
   - 분위와 동점은 v2 엔진의 `sequential` 필터(`scope` global 분위 → filtered `top_n`, rank "first", 동점은 종목 열 순서)와 같다. 일반 교집합 조합의 평균순위 분위와는 경계가 조금 다르다.
   - 순위 팩터가 결측인 코인은 그 칸의 순위에서 빠진다.
   - 코드 표기: `seq:turnover1-return3:impact:low10`. 13개 팩터에 기본값이면 9칸 × 11개 × 2방향 = 198개다.
-  - `quantiles` 기본 3(2~9), `top_n` 기본 10이다.
+  - `quantiles` 기본 3(2\~9), `top_n` 기본 10이다.
 - `combinations`의 `conditional`은 이전 단계에서 고른 종목 안에서 다음 팩터의 분위 순위를 다시 계산한다. 각 단계에 `factors`를 생략하면 전체 설정 팩터 중 해당 경로에서 아직 쓰지 않은 팩터를 모두 시도한다. `depths`를 생략하면 끝 단계까지 적용한 결과만 평가한다.
 
   ```json
@@ -822,7 +822,7 @@ py scripts/build_factor_returns_v2.py --config-json configs/research/factors_kr_
 - 출력: `factor_returns_daily.csv`(MKT·팩터·RF, 일별 소수 수익률), `portfolio_returns_daily.csv`(MARKET과 정렬별 포트폴리오, 예: `bm_S1` = 소형·B/M 하위),
   `portfolio_formation.csv`(정렬일별 종목 수·분위 경계·커버리지), `portfolio_members.parquet`(정렬일별 종목·비중), `factor_report.json`(팩터별 시작일·연평균·변동성·월간 t값, 월간 상관, 시장 포트폴리오 대 지수).
 - 국내 주식 설정: KOSPI 보통주 중 신호일에 거래가 있는 종목, 규모 중앙값 × 특성 30·70% 분위, 시가총액 가중, 수익률은 `total_return_price`, 엔진 실행은 거래량 기준.
-  B/M = 공시된 최신 자본총계(`fundamental_total_equity`, 요약재무 `enpTcptAmt`) ÷ 시가총액을 매월 갱신하고 자본 0 이하는 뺀다. 모멘텀은 `trade_price`의 t−252~t−21 거래일 수익률이다.
+  B/M = 공시된 최신 자본총계(`fundamental_total_equity`, 요약재무 `enpTcptAmt`) ÷ 시가총액을 매월 갱신하고 자본 0 이하는 뺀다. 모멘텀은 `trade_price`의 t−252\~t−21 거래일 수익률이다.
   재무값이 있는 종목이 유니버스의 절반을 넘는 2016-04 정렬부터 SMB·HML이 나온다(재무 원천이 2015 사업연도부터).
   은행·보험·증권·기타금융(금융지주 포함, 일반 지주회사 제외)과 리츠는 `custom:financial_sector_flag`로 B/M을 가려
   SMB·HML 정렬에서 뺀다(Fama–French 1992와 같은 처리). 시장 포트폴리오(MKT)와 규모 분위 경계에는 포함한다.
@@ -854,7 +854,7 @@ py scripts/build_factor_returns_v2.py --config-json configs/research/factors_kr_
 config가 `configs/research/` 아래인데 이 옵션이 없으면 경고만 출력하고 실행은 계속한다.
 
 - 실험 번호는 먼저 `scripts/research/research_db_v2.py prereg`로 받는다. 없는 번호면 백테스트 전에 중단한다.
-- 평가는 `backtest/equity_curve.parquet`(또는 `.csv`)의 일말 값 수익률로 한다. 기간은 실험의 `select_start`~`select_end`이고, 비어 있으면 전체 기간이다.
+- 평가는 `backtest/equity_curve.parquet`(또는 `.csv`)의 일말 값 수익률로 한다. 기간은 실험의 `select_start`\~`select_end`이고, 비어 있으면 전체 기간이다.
   값은 평균(bp), Newey-West t(lag 10), 샤프(√365), MDD, 3등분 평균, 연도별 수익률, 라이브 기준 run과의 상관이다.
   상관은 라이브 run의 `2021-12-31` 이후와 겹치는 날이 30일 이상일 때만 계산한다.
 - 사전 등록한 통과 기준(`bar_json`: `metric`·`op`·`value`, 선택 `thirds`)으로 `passes_bar`를 채운다.
@@ -877,7 +877,7 @@ config가 `configs/research/` 아래인데 이 옵션이 없으면 경고만 출
     - 이미 있는 짝은 `similar-ok --group "tag structure" --name long --other long_short_pair --reason 이유`로 확인 표시한다. `--group`은 `check`가 출력하는 이름(`idea`, `candidate`, `tag <갈래>`)이다.
     - 비교 범위: 아이디어 전체, 후보 전체, 태그는 같은 갈래.
     - 비슷함의 기준: 소문자로 바꾸고 `_`·`-`를 빼면 같은 이름이다. 또는 `_`·`-`로 나눈 단어 목록에서 한쪽이 다른 쪽의 앞이나 뒤와 같다.
-      예: `upbit`~`upbit_krw`, `I-KIMCHI`~`I-KIMCHI-SHORT`. 단어가 중간에만 겹치는 `short`·`long_short_pair`는 비슷하지 않다.
+      예: `upbit`\~`upbit_krw`, `I-KIMCHI`\~`I-KIMCHI-SHORT`. 단어가 중간에만 겹치는 `short`·`long_short_pair`는 비슷하지 않다.
   - `tag-add`는 `--description`이 필수다. 설명은 `tag-describe`로 고친다.
   - `add-candidate --date YYYY-MM-DD`는 실제 등록일을 `created_at`과 첫 상태 기록에 쓴다. 이미 넣은 후보의 날짜는 `candidate-date --id --date`로 고친다.
 - 목록: `list ideas|experiments|candidates|tags [--status] [--idea] [--ledger]`. 실험은 기록된 칸 수와 판정을, 태그는 설명·상태·사용 횟수를 보여 준다.
@@ -979,5 +979,5 @@ py -X utf8 scripts/research/analyze_strategy_uncertainty_v2.py --strategy 수익
 | `--not-binance-alts` | 바이낸스 알트 선물 수익이 아닐 때만 켠다. 끄면(기본) 알트 보류 기간이 섞인 수익에서 멈춘다. |
 
 - 비교: 샤프 차이와 하루 평균 수익 차이에 95% 구간을 붙인다. 두 전략에서 같은 날을 함께 뽑는다. CAGR과 낙폭(폴더는 원래 봉 기준)은 관측값만 낸다.
-- `Adjusted Sharpe`(횟수 보정 샤프): 모든 시험의 평균 수익을 0으로 맞추고 같은 날을 함께 뽑아, 그중 가장 좋은 것이 운만으로 이 전략만큼 나올 확률(`Adjusted P`)을 구해 샤프로 되돌린다. 서로 닮은 시험은 저절로 적게 세어진다. 증거의 세기를 나타낸 값이며 앞으로의 기대 샤프가 아니다. 저장하지 않은 시험과 시장 변화는 반영하지 못한다. 3년쯤 되는 자료에서도 조금 덜 깎는다(실력 없는 자료에서 5%여야 할 비율이 8~13%).
+- `Adjusted Sharpe`(횟수 보정 샤프): 모든 시험의 평균 수익을 0으로 맞추고 같은 날을 함께 뽑아, 그중 가장 좋은 것이 운만으로 이 전략만큼 나올 확률(`Adjusted P`)을 구해 샤프로 되돌린다. 서로 닮은 시험은 저절로 적게 세어진다. 증거의 세기를 나타낸 값이며 앞으로의 기대 샤프가 아니다. 저장하지 않은 시험과 시장 변화는 반영하지 못한다. 3년쯤 되는 자료에서도 조금 덜 깎는다(실력 없는 자료에서 5%여야 할 비율이 8\~13%).
 - `Adjusted Sharpe Is Lower Bound`가 `true`이면 재추출 횟수가 모자라 더 높은 값을 가리지 못한 것이다. `--bootstrap-reps`를 늘린다.

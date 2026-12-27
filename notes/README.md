@@ -10,6 +10,7 @@
 - [바이낸스 선물 데이터 수집](binance_futures_data_collection_v2.md)
 
 **지수 개발**
+- [지수 개발 개요](portfolio/index/README.md)
 - [코스피 상위 200 15% 상한 지수 방법론](portfolio/index/methodology.md), [한 장 요약](portfolio/index/one_page_summary.md)
 - [코스피 상위 200 가치 지수 방법론](portfolio/index/value_methodology.md)
 

@@ -167,7 +167,7 @@ py scripts/binance_futures_collector_v2.py --source archive --all-symbols --star
 | `--end` | 생략하면 BTC의 가장 최근 공개 월별 펀딩 파일 다음 달 1일을 종료 경계로 사용한다. 실시간 자료까지 받은 것으로 가정하지 않는다. |
 | `--plan-only` | 원본 ZIP을 받지 않고 `inventory.json`, `report.json`에 목록·ZIP 총 바이트를 기록한다. 기존 파일을 포함한 전체 원본 크기이며 풀린 CSV·캐시·임시 공간은 별도다. |
 | `--download-only` | 체크섬을 통과한 원본 ZIP까지만 저장하며 백테스트 캐시는 게시하지 않는다. `--plan-only`와 동시에 사용할 수 없다. |
-| `--workers` | 목록 조회·다운로드 및 공식 일별 봉 복구의 동시 작업 수. 기본 4, 범위 1~32. 종목별 데이터 병합·검증·Parquet 저장은 순차 처리한다. |
+| `--workers` | 목록 조회·다운로드 및 공식 일별 봉 복구의 동시 작업 수. 기본 4, 범위 1\~32. 종목별 데이터 병합·검증·Parquet 저장은 순차 처리한다. |
 | `--pause-seconds` | REST 기본 0.15초, 아카이브 기본 0초. 명시한 대기는 유지한다. 아카이브에서도 HTTP 429/5xx 재시도·백오프는 계속 적용한다. |
 | `--refresh-archives` | 생략 시 보관한 CHECKSUM·파일 크기·SHA256이 일치하면 네트워크 다운로드를 생략한다. 지정하면 원격 CHECKSUM을 다시 조회해 수정된 아카이브도 확인한다. |
 | `--reuse-inventory` | 저장한 종목·봉 주기·기간의 목록을 재사용하고 원격 목록 조회를 생략한다. `--data-group` 생략 시 기존 metrics 모드 일치를 요구한다. 명시하면 저장된 목록에서 해당 그룹만 처리할 수 있다. `metrics`·`all`은 metrics 포함 목록이 필요하다. `--end` 생략 시 저장한 종료일을 고정하므로 새 기간·새 심볼을 자동 추가하지 않는다. |
