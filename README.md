@@ -18,7 +18,7 @@
 
 ## 활용 사례
 
-- [지수 개발](notes/portfolio/index/README.md) - 코스피 상위 200 상한 지수와 가치 지수, SQL 재계산으로 검증
+- [지수 개발](notes/portfolio/index/README.md) - 코스피 상위 200 비중상한 지수와 가치 지수, SQL 재계산으로 검증
 - [국내 주식](notes/strategy_examples.md#strategy-kr-stock) - 업종 내 순위 모멘텀, KOSPI 대형주 5종목
 - [미국 ETF](notes/strategy_examples.md#strategy-us-etf) - 업종·국가·금·장기채 17개 ETF 순위 모멘텀
 - [BTC 현물](notes/strategy_examples.md#strategy-btc-spot) - 이동평균과 변동성 조건
