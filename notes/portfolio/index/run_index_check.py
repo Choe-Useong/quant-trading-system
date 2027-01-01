@@ -6,6 +6,7 @@ sections 6 and 7 of index_check.sql, so the cap and index sections are the same 
 """
 import argparse
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -19,13 +20,17 @@ def main() -> None:
     p.add_argument("--daily-dir", required=True, help="Folder with daily_YYYY.parquet")
     p.add_argument("--config", required=True, help="Index config (its excluded_markets are left out)")
     p.add_argument("--end", required=True, help="Last day, e.g. 2026-12-22")
-    p.add_argument("--compare", required=True, help="CSV of the Python index: date in the first column")
-    p.add_argument("--column", required=True, help="Column of that CSV")
+    p.add_argument("--compare", required=True, help="CSV (date in the first column) or parquet (date index) of the Python index")
+    p.add_argument("--column", required=True, help="Column of that file")
     p.add_argument("--show", help="Reset day whose first members are printed; default: the last one")
     p.add_argument("--quarterly", help="Value index: fundamentals_quarterly.parquet from the same export")
     p.add_argument("--company-cap", help="Value index: fundamental_company_outstanding_market_cap.parquet of the cache")
     p.add_argument("--weights-out", help="Write the weights table (reset_day, stock_code, weight) to this CSV")
     p.add_argument("--cap", type=float, help="Other weight cap for a comparison index, e.g. 1 for no cap (default 0.15)")
+    p.add_argument("--count", type=int, help="Other number of stocks for a comparison index (default 200); the keep band "
+                   "moves with it (90%% and 110%%, as 180 and 220 for 200)")
+    p.add_argument("--rank-only", action="store_true", help="Comparison index by rank alone: no keep band, no listing-age "
+                   "rule, no REIT/infrastructure exclusion (the rules before they were added)")
     p.add_argument("--drop-financial", action="store_true",
                    help="With --weights-out: weights of the comparison index without financial companies "
                         "(the same stocks less those flagged financial 5 trading days before, re-capped at 15%%)")
@@ -63,6 +68,20 @@ def main() -> None:
         if value or not args.weights_out:
             p.error("--drop-financial is for the cap index with --weights-out")
         args.cap = 1.0   # start from plain market-cap weights, cap again after dropping
+    if args.count is not None and args.count < 1:
+        p.error("--count must be at least 1")
+    count = args.count or 200
+    if args.count is not None or args.rank_only:
+        # these numbers appear only in sections 4 to 6 (checked by the counts): 200 stocks, band 180/220
+        assert script.count("pick_no <= 200") == 1 and script.count("180") == 5 and script.count("220") == 3
+        low, high = (count, count) if args.rank_only else (round(count * 0.9), round(count * 1.1))
+        # one pass, so a new number that contains 180 or 220 (e.g. --count 180) is not replaced again
+        script = re.sub(r"pick_no <= 200|180|220", lambda m: {"180": str(low), "220": str(high)}.get(m[0], f"pick_no <= {count}"), script)
+    if args.rank_only:
+        rule = "WHERE t.rank_all <= 50 OR JULIANDAY(t.selection_day) - JULIANDAY(l.first_day) >= 80;"
+        assert script.count(rule) == 1
+        script = script.replace(rule, "WHERE 1;")
+        db.execute("DELETE FROM excluded")
     if args.cap is not None:
         # the 15% cap is written as 0.15 in section 7 only (4 times); 1 leaves every weight uncapped
         assert script.count("0.15") == 4
@@ -84,7 +103,8 @@ def main() -> None:
     print(pd.read_sql("SELECT size_rank, name, ROUND(weight * 100, 2) AS weight_pct FROM weights "
                       "WHERE reset_day = ? ORDER BY size_rank LIMIT 5", db, params=(show,)).to_string(index=False))
     sql = pd.read_sql("SELECT * FROM index_level ORDER BY date", db, index_col="date")["level"]
-    python = pd.read_csv(args.compare, index_col=0)[args.column]
+    frame = pd.read_parquet(args.compare) if args.compare.endswith(".parquet") else pd.read_csv(args.compare, index_col=0)
+    python = frame[args.column]
     python.index = pd.to_datetime(python.index).strftime("%Y-%m-%d")
     # Compare on the same days only after checking both sides have every day: a day missing on one side
     # would otherwise drop out of max() silently and the largest gap would look smaller than it is.
