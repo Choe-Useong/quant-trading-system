@@ -72,7 +72,17 @@ def main() -> None:
     sql = pd.read_sql("SELECT * FROM index_level ORDER BY date", db, index_col="date")["level"]
     python = pd.read_csv(args.compare, index_col=0)[args.column]
     python.index = pd.to_datetime(python.index).strftime("%Y-%m-%d")
-    python = python.reindex(sql.index)
+    # Compare on the same days only after checking both sides have every day: a day missing on one side
+    # would otherwise drop out of max() silently and the largest gap would look smaller than it is.
+    python = python.loc[sql.index[0]:sql.index[-1]]
+    sql_only, python_only = sql.index.difference(python.index), python.index.difference(sql.index)
+    blank_sql, blank_python = int(sql.isna().sum()), int(python.isna().sum())
+    print(f"날짜 SQL {len(sql)}일 · 파이썬 {len(python)}일 · SQL에만 {len(sql_only)} · 파이썬에만 {len(python_only)} · "
+          f"빈 값 SQL {blank_sql} · 파이썬 {blank_python}")
+    if len(sql_only) or len(python_only) or blank_sql or blank_python:
+        print("SQL에만:", list(sql_only[:10]), "파이썬에만:", list(python_only[:10]))
+        raise SystemExit("날짜가 맞지 않거나 빈 값이 있어 비교하지 않는다")
+    python = python.loc[sql.index]
     print(f"{len(sql)}일  끝값 SQL {sql.iloc[-1]:.4f}  파이썬 {python.iloc[-1]:.4f}  "
           f"하루라도 가장 큰 차이 {(sql / python - 1).abs().max():.2e}")
 
