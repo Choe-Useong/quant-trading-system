@@ -152,6 +152,7 @@
     "tests/test_export_public_release_v2.py",
     "tests/test_live_state_safety_v2.py",
     "tests/test_factor_returns_v2.py",
+    "tests/test_index_halt_check.py",
     "us_stock_live/active_profile.py",
     "us_stock_live/common/__init__.py",
     "us_stock_live/common/env.py",
