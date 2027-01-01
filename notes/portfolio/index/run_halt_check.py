@@ -33,7 +33,7 @@ As in the backtest program, the breach and the cut are decided on the weights th
 traded (the run without the halt rule); the halt rule then applies to those cut orders like to any other.
 
 Rerun this with run_index_check.py whenever the index rules, index_check.sql, corporate_events.csv or the backtest
-program's halt handling change. No unit test: without events it must match the backtest program day by day, and
+program's halt handling change. Without events it must match the backtest program day by day, and
 with events it matched an implementation written separately from the rules (2027-01-01). If the index moves back
 to the backtest program, remove this file, corporate_events.csv, their lines in configs/public_release_v2.json
 and their mentions in methodology.md, value_methodology.md, one_page_summary.md and README.md.
