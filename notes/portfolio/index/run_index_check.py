@@ -25,6 +25,10 @@ def main() -> None:
     p.add_argument("--quarterly", help="Value index: fundamentals_quarterly.parquet from the same export")
     p.add_argument("--company-cap", help="Value index: fundamental_company_outstanding_market_cap.parquet of the cache")
     p.add_argument("--weights-out", help="Write the weights table (reset_day, stock_code, weight) to this CSV")
+    p.add_argument("--cap", type=float, help="Other weight cap for a comparison index, e.g. 1 for no cap (default 0.15)")
+    p.add_argument("--drop-financial", action="store_true",
+                   help="With --weights-out: weights of the comparison index without financial companies "
+                        "(the same stocks less those flagged financial 5 trading days before, re-capped at 15%%)")
     args = p.parse_args()
     value = args.quarterly is not None
     if value != (args.company_cap is not None):
@@ -42,7 +46,7 @@ def main() -> None:
         d = pd.read_parquet(f, columns=["stock_code", "market", "common_share"])
         kospi |= set(d.loc[(d["market"].astype(str) == "KOSPI") & d["common_share"].astype(bool), "stock_code"].astype(str))
     for f in files:
-        d = pd.read_parquet(f, columns=COLUMNS + (["financial_sector"] if value else []))
+        d = pd.read_parquet(f, columns=COLUMNS + (["financial_sector"] if value or args.drop_financial else []))
         d = d[d["stock_code"].astype(str).isin(kospi)]
         d["date"] = pd.to_datetime(d["date"]).dt.strftime("%Y-%m-%d")
         for column in ("stock_code", "name", "market"):
@@ -55,8 +59,18 @@ def main() -> None:
         load_value_inputs(db, args.quarterly, args.company_cap, kospi, args.end)
         head, tail = script.split("\n-- 7.", 1)
         script = head + "\n" + Path(__file__).with_name("value_check.sql").read_text(encoding="utf-8") + "\n-- 7." + tail
+    if args.drop_financial:
+        if value or not args.weights_out:
+            p.error("--drop-financial is for the cap index with --weights-out")
+        args.cap = 1.0   # start from plain market-cap weights, cap again after dropping
+    if args.cap is not None:
+        # the 15% cap is written as 0.15 in section 7 only (4 times); 1 leaves every weight uncapped
+        assert script.count("0.15") == 4
+        script = script.replace("0.15", repr(float(args.cap)))
     db.executescript(script)
-    if args.weights_out:
+    if args.weights_out and args.drop_financial:
+        drop_financial(db).to_csv(args.weights_out, index=False, encoding="utf-8-sig")
+    elif args.weights_out:
         pd.read_sql("SELECT reset_day, stock_code, name, weight FROM weights ORDER BY reset_day, size_rank",
                     db).to_csv(args.weights_out, index=False, encoding="utf-8-sig")
 
@@ -85,6 +99,25 @@ def main() -> None:
     python = python.loc[sql.index]
     print(f"{len(sql)}일  끝값 SQL {sql.iloc[-1]:.4f}  파이썬 {python.iloc[-1]:.4f}  "
           f"하루라도 가장 큰 차이 {(sql / python - 1).abs().max():.2e}")
+
+
+def drop_financial(db: sqlite3.Connection) -> pd.DataFrame:
+    """Weights table without the stocks flagged financial 5 trading days before each reset, capped at 15%."""
+    w = pd.read_sql("SELECT reset_day, stock_code, name, weight FROM weights ORDER BY reset_day, size_rank", db)
+    days = [r[0] for r in db.execute("SELECT DISTINCT date FROM daily ORDER BY date")]
+    flag = pd.read_sql("SELECT date, stock_code, financial_sector FROM daily", db).set_index(["date", "stock_code"])["financial_sector"]
+    out = []
+    for day, g in w.groupby("reset_day"):
+        before = days[days.index(day) - 5]
+        keep = g[[flag.get((before, c)) == 0 for c in g["stock_code"]]].copy()   # a missing flag is not kept
+        size, at_cap = keep["weight"] / keep["weight"].sum(), pd.Series(False, index=keep.index)
+        weight = size
+        while (weight > 0.15 + 1e-12).any():   # same cap as section 7 of index_check.sql
+            at_cap |= weight >= 0.15 - 1e-12
+            rest = size.where(~at_cap, 0.0)
+            weight = (rest / rest.sum() * (1.0 - 0.15 * at_cap.sum())).where(~at_cap, 0.15)
+        out.append(keep.assign(weight=weight))
+    return pd.concat(out)
 
 
 def load_value_inputs(db: sqlite3.Connection, quarterly_path: str, company_cap_path: str, kospi: set, end: str) -> None:

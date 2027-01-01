@@ -194,6 +194,7 @@
     "notes/portfolio/index/value_check.sql",
     "notes/portfolio/index/run_index_check.py",
     "notes/portfolio/index/run_halt_check.py",
+    "notes/portfolio/index/corporate_events.csv",
     "notes/portfolio/index/falls.svg",
     "notes/portfolio/index/index_level.svg",
     "notes/portfolio/index/top2_share.svg",
