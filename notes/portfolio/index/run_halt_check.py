@@ -20,8 +20,9 @@ at the exchange ratio (or cash). Received shares are held until the next rebalan
 stock already merged away goes to its acquirer. value_ratio in the file is what the received shares (or cash) are
 worth per old share, at actual (not split-adjusted) closing prices: received shares on `day` over the old share
 on `base_day`. Split: base_day = the last halted day before relisting (its total-return price includes dividends
-paid during the halt), day = relisting day. Merger: both the absorbed stock's last trade day (the table keeps its
-price frozen a few weeks more), or day = the acquirer's first day if it was new. An order still waiting for a
+paid during the halt), day = relisting day. Merger: both the absorbed stock's last trade day, or day = the acquirer's
+first day if it was new. Until `day` the old stock is held at its last price, also where the table stops its
+price earlier (it is not sold as delisted). An order still waiting for a
 halted company (a rebalance during the halt) applies on relisting to the part that remains, in proportion to value,
 and received shares are kept on top of it.
 
@@ -99,6 +100,13 @@ def simulate(price: pd.DataFrame, volume: pd.DataFrame, requests: dict, defer: b
     tradable = finite & (np.nan_to_num(volume.to_numpy(), nan=0.0) > 0)
     last = price.ffill().to_numpy()
     end = np.array([np.flatnonzero(finite[:, j])[-1] if finite[:, j].any() else -1 for j in range(n)])
+    for t_event, items in (events or {}).items():
+        for j, base, _ in items:
+            if not finite[base, j]:
+                raise SystemExit(f"{days[base].date()} {price.columns[j]} 기준일 가격이 없다")
+            # a stock waiting for its event (e.g. an acquirer listed weeks later) is held at its last price until
+            # then even if the table stops its price earlier; otherwise it would be sold as delisted and never convert
+            end[j] = max(end[j], t_event - 1)
     units, cash, pending, levels, cuts, breaches = np.zeros(n), 1000.0, {}, [], [], []
     merged = {}   # stock merged away -> stocks it became, for later weights
     breach_day, breach_cut, breach_orders = None, None, {}
