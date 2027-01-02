@@ -32,10 +32,11 @@ UNION ALL
 SELECT '가격이 0 이하', COUNT(*) FROM daily WHERE total_return_close <= 0;
 
 -- 4. 선정일 순위: 코스피 보통주 가운데 그날 거래된 종목. 상장 80일이 안 됐으면 빼되 시가총액 50위 안은 남긴다.
+--    시가총액이 같으면 종목코드 순이다(자료에 시가총액이 같은 종목이 있는 날이 있다).
 CREATE TABLE ranked AS
 WITH traded AS (
     SELECT r.reset_no, r.reset_day, r.selection_day, d.stock_code, d.name, d.market_cap,
-           ROW_NUMBER() OVER (PARTITION BY r.reset_no ORDER BY d.market_cap DESC) AS rank_all
+           ROW_NUMBER() OVER (PARTITION BY r.reset_no ORDER BY d.market_cap DESC, d.stock_code) AS rank_all
     FROM resets AS r
     JOIN daily AS d ON d.date = r.selection_day
     WHERE d.market = 'KOSPI' AND d.common_share = 1 AND d.volume > 0
@@ -43,7 +44,7 @@ WITH traded AS (
     SELECT stock_code, MIN(date) AS first_day FROM daily GROUP BY stock_code
 )
 SELECT t.reset_no, t.reset_day, t.stock_code, t.name, t.market_cap,
-       ROW_NUMBER() OVER (PARTITION BY t.reset_no ORDER BY t.market_cap DESC) AS size_rank
+       ROW_NUMBER() OVER (PARTITION BY t.reset_no ORDER BY t.market_cap DESC, t.stock_code) AS size_rank
 FROM traded AS t
 JOIN listed AS l ON l.stock_code = t.stock_code
 WHERE t.rank_all <= 50 OR JULIANDAY(t.selection_day) - JULIANDAY(l.first_day) >= 80;
