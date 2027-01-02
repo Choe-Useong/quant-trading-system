@@ -28,6 +28,6 @@
 
 ## 개발
 
-기획과 의사결정은 직접, 코드는 AI 코딩 에이전트로 작성([작업 방식](notes/ai_collaboration.md))
+기획과 의사결정은 직접, 코드는 AI 도구로 작성([작업 방식](notes/ai_collaboration.md))
 
 Python, pandas, NumPy, Numba, vectorbt, arch, scikit-learn, LightGBM
