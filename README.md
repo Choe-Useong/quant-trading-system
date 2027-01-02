@@ -2,6 +2,8 @@
 
 국내 주식·ETF, 미국 ETF, 가상자산 전략을 백테스트하고 자동매매로 운영하는 개인 프로젝트
 
+지수 개발: 코스피 상위 200종목 대상 비중상한 지수와 가치 지수의 규칙 설계와 SQL 재계산 검증 ([지수 개발](notes/portfolio/index/README.md))
+
 ![시스템 구조](notes/assets/system_architecture.png)
 
 ## 구성
