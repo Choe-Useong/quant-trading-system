@@ -19,12 +19,12 @@
 ## 활용 사례
 
 - [지수 개발](notes/portfolio/index/README.md) - 코스피 상위 200 비중상한 지수와 가치 지수, SQL 재계산으로 검증
-- [국내 대형주](notes/strategy_examples.md#strategy-kr-stock) - 업종 내 순위 모멘텀, KOSPI 시가총액 상위 100개 중 5종목
+- [국내 대형주](notes/strategy_examples.md#strategy-kr-stock) - 업종 내 순위 모멘텀, 코스피 시가총액 상위 100개 중 5종목
 - [국내 소형주](notes/strategy_examples.md#strategy-kr-small) - 가치·이익 증가·주식 수 결합, 30종목
 - [미국 ETF](notes/strategy_examples.md#strategy-us-etf) - 업종·국가·금·장기채 17개 ETF 순위 모멘텀
 - [BTC 현물](notes/strategy_examples.md#strategy-btc-spot) - 이동평균과 변동성 조건
 - [가상자산 선물](notes/strategy_examples.md#strategy-alt-futures) - 거래대금·수익률 그룹 롱숏
-- [KOSPI·KOSDAQ 지수 재현](notes/index_replication.md) - KOSPI 추적오차 연 0.11%
+- [KOSPI·KOSDAQ 지수 재현](notes/index_replication.md) - 코스피 추적오차 연 0.11%
 
 ## 개발
 
