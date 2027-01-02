@@ -2,8 +2,6 @@
 
 국내 주식·ETF, 미국 ETF, 가상자산 전략을 백테스트하고 자동매매로 운영하는 개인 프로젝트
 
-지수 개발: 코스피 상위 200종목 대상 비중상한 지수와 가치 지수의 규칙 설계와 SQL 재계산 검증 ([지수 개발](notes/portfolio/index/README.md))
-
 ![시스템 구조](notes/assets/system_architecture.png)
 
 ## 구성
@@ -30,6 +28,6 @@
 
 ## 개발
 
-기획·의사결정은 직접, 코드 작성은 AI 코딩 에이전트 사용. [AI 협업 방식](notes/ai_collaboration.md)
+기획과 의사결정은 직접, 코드는 AI 코딩 에이전트로 작성([작업 방식](notes/ai_collaboration.md))
 
 Python, pandas, NumPy, Numba, vectorbt, arch, scikit-learn, LightGBM
